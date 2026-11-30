@@ -70,6 +70,7 @@ def _handle_fetch_transcript(args: dict, **kw) -> str:
             "transcript_path": t["transcript_path"],
             "transcript_txt": t["transcript_txt"],
             "work_dir": t["work_dir"],
+            "transcript_source": t.get("transcript_source", ""),
             "preview": t["segments"][:5],
         }
     return _dispatch(run, "ce_fetch_transcript", "Failed to fetch transcript")
@@ -141,6 +142,9 @@ def _handle_cut_clips(args: dict, **kw) -> str:
             out_dir=out_dir,
             segments=segments,
             subs=bool(args.get("subs", True)),
+            face_crop=bool(args.get("face_crop", True)),
+            face_samples=int(args.get("face_samples", 9)),
+            verify=bool(args.get("verify", True)),
         )
     return _dispatch(run, "ce_cut_clips", "Failed to cut clips")
 
@@ -236,6 +240,9 @@ CUT_CLIPS_SCHEMA = {
             "out_dir": {"type": "string", "description": "Optional output directory."},
             "segments": {"type": "array", "description": "Transcript segments for subtitle timing."},
             "subs": {"type": "boolean", "description": "Burn subtitles. Default true."},
+            "face_crop": {"type": "boolean", "description": "Face-aware vertical crop. Samples frames, finds the largest face, offsets the 9:16 crop to keep it in frame. Falls back to center when no face is found. Default true."},
+            "face_samples": {"type": "integer", "description": "How many frames to sample for face detection. Default 9."},
+            "verify": {"type": "boolean", "description": "Probe every finished clip for duration, resolution, audio, subtitles, loudness near -14 LUFS, and non-black frames. Default true."},
         },
         "required": ["video_path", "clips"],
     },

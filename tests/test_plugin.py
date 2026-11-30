@@ -419,3 +419,79 @@ def test_pairwise_swaps_order_to_cancel_position_bias(monkeypatch):
     monkeypatch.setattr(judge_mod, "compare_pair", always_first)
     wins = judge_mod.rank_pairwise("m", [{"id": "A", "text": "a"}, {"id": "B", "text": "b"}])
     assert wins == {"A": 1, "B": 1}
+
+
+def test_expand_start_walks_back_to_a_clean_lead_in():
+    eng = _load_engine()
+    segs = [
+        {"start": 0.0, "duration": 3.0, "text": "So I asked him what happened next."},
+        {"start": 3.0, "duration": 3.0, "text": "was that the moment you knew it was real?"},
+        {"start": 6.0, "duration": 4.0, "text": "And he said yes, without hesitation."},
+        {"start": 10.0, "duration": 4.0, "text": "That was the first time I believed him."},
+    ]
+    assert not eng._starts_clean(segs, 1)[0]
+    i, expanded = eng._expand_candidate_start(segs, 1)
+    assert i == 0
+    assert expanded == 3.0
+    assert eng._starts_clean(segs, i)[0]
+
+
+def test_expand_start_respects_a_real_pause():
+    eng = _load_engine()
+    segs = [
+        {"start": 0.0, "duration": 2.0, "text": "A clean setup sentence here."},
+        {"start": 10.0, "duration": 3.0, "text": "was that when it changed for you?"},
+    ]
+    i, expanded = eng._expand_candidate_start(segs, 1)
+    assert i == 1
+    assert expanded == 0.0
+
+
+def test_expand_start_caps_at_three_segments():
+    eng = _load_engine()
+    segs = [
+        {"start": 0.0, "duration": 2.0, "text": "was one"},
+        {"start": 2.0, "duration": 2.0, "text": "was two"},
+        {"start": 4.0, "duration": 2.0, "text": "was three"},
+        {"start": 6.0, "duration": 2.0, "text": "was four"},
+        {"start": 8.0, "duration": 2.0, "text": "was five"},
+    ]
+    i, expanded = eng._expand_candidate_start(segs, 4)
+    assert i == 1
+    assert expanded == 6.0
+
+
+def test_score_moments_uses_expansion(monkeypatch):
+    eng = _load_engine()
+    calls = []
+    real = eng._expand_candidate_start
+
+    def spy(segments, i):
+        calls.append(i)
+        return real(segments, i)
+
+    monkeypatch.setattr(eng, "_expand_candidate_start", spy)
+    eng.score_moments(_segments_for_judge(), 45, 60, count=2)
+    assert calls
+
+
+def test_face_crop_returns_none_for_a_missing_video(tmp_path):
+    eng = _load_engine()
+    expr, note = eng._face_crop_track(str(tmp_path / "missing.mp4"), 0.0, 1.0, min_samples=2)
+    assert expr is None
+    assert note
+
+
+def test_verify_clip_flags_a_missing_file(tmp_path):
+    eng = _load_engine()
+    out = eng._verify_clip("ffmpeg", str(tmp_path / "nope.mp4"), 10.0, "h", None, False)
+    assert out["ok"] is False
+    assert out["checks"]["file"] is False
+
+
+def test_save_transcript_writes_json_and_txt(tmp_path):
+    eng = _load_engine()
+    segs = [{"start": 1.0, "duration": 2.0, "text": "Hello there."}]
+    jp, tp = eng._save_transcript(segs, str(tmp_path))
+    assert json.loads(open(jp, encoding="utf-8").read())[0]["text"] == "Hello there."
+    assert "00:01 | Hello there." in open(tp, encoding="utf-8").read()

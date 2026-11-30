@@ -202,11 +202,83 @@ def _parse_vtt(path: str) -> List[Dict[str, Any]]:
     return segments
 
 
+def _save_transcript(segments: List[Dict[str, Any]], out_dir: str) -> tuple[str, str]:
+    transcript_path = os.path.join(out_dir, "transcript.json")
+    with open(transcript_path, "w", encoding="utf-8") as f:
+        json.dump(segments, f, ensure_ascii=False, indent=2)
+    txt_lines = [
+        f"{int(s['start'] // 60):02d}:{int(s['start'] % 60):02d} | {s['text']}"
+        for s in segments
+    ]
+    txt_path = os.path.join(out_dir, "transcript.txt")
+    with open(txt_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(txt_lines))
+    return transcript_path, txt_path
+
+
+def _yta_segments(url: str) -> List[Dict[str, Any]]:
+    """Timed captions through youtube-transcript-api, no download."""
+    try:
+        from youtube_transcript_api import YouTubeTranscriptApi
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"youtube-transcript-api not installed ({e})")
+    api = YouTubeTranscriptApi()
+    fetched = api.fetch(video_id(url), languages=["en", "en-US", "en-GB"])
+    segments: List[Dict[str, Any]] = []
+    for s in fetched:
+        if isinstance(s, dict):
+            start, dur, text = s.get("start"), s.get("duration"), s.get("text")
+        else:
+            start, dur, text = s.start, s.duration, s.text
+        if text and str(text).strip():
+            segments.append({
+                "start": float(start),
+                "duration": max(0.0, float(dur or 0)),
+                "text": str(text).strip(),
+            })
+    if not segments:
+        raise RuntimeError("youtube-transcript-api returned no segments")
+    return segments
+
+
+def _whisper_segments(url: str, out_dir: str) -> List[Dict[str, Any]]:
+    """Last resort: download the audio and transcribe it locally."""
+    try:
+        from faster_whisper import WhisperModel
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"faster-whisper not installed ({e})")
+    yt = _ytdlp()
+    audio = os.path.join(out_dir, "audio.m4a")
+    r = subprocess.run(
+        [yt, "-x", "--audio-format", "m4a", "-o", audio, "--", url],
+        capture_output=True, text=True, timeout=1800,
+    )
+    if r.returncode != 0 or not os.path.exists(audio):
+        raise RuntimeError(f"audio download failed: {r.stderr[-300:]}")
+    model_name = os.environ.get("CE_WHISPER_MODEL", "base")
+    device = os.environ.get("CE_WHISPER_DEVICE", "cpu")
+    model = WhisperModel(model_name, device=device, compute_type="int8")
+    iterator, _info = model.transcribe(audio, vad_filter=True)
+    segments: List[Dict[str, Any]] = []
+    for s in iterator:
+        text = (s.text or "").strip()
+        if text:
+            segments.append({
+                "start": float(s.start),
+                "duration": max(0.0, float(s.end - s.start)),
+                "text": text,
+            })
+    if not segments:
+        raise RuntimeError("faster-whisper returned no segments")
+    return segments
+
+
 def fetch_transcript(url: str, out_dir: Optional[str] = None) -> Dict[str, Any]:
     """Download the transcript and metadata for a YouTube video.
 
-    Returns {video_id, title, channel, duration, segment_count, transcript_path,
-    transcript_txt, segments}.
+    Order: yt-dlp captions, then youtube-transcript-api, then local
+    faster-whisper on the downloaded audio. The first source that returns
+    timed segments wins, and transcript_source records which one it was.
     """
     yt = _ytdlp()
     url = validate_video_url(url)
@@ -232,34 +304,40 @@ def fetch_transcript(url: str, out_dir: Optional[str] = None) -> Dict[str, Any]:
         capture_output=True, text=True, timeout=300,
     )
     vtt_files = sorted(f for f in os.listdir(out_dir) if f.endswith(".vtt"))
-    if not vtt_files:
-        raise RuntimeError(
-            "No transcript found. The video may have no captions, or yt-dlp "
-            f"could not fetch them. yt-dlp said: {sub.stderr[-300:]}"
-        )
-
-    segments = _parse_vtt(os.path.join(out_dir, vtt_files[0]))
+    segments: List[Dict[str, Any]] = []
+    source = ""
+    notes: List[str] = []
+    if vtt_files:
+        try:
+            segments = _parse_vtt(os.path.join(out_dir, vtt_files[0]))
+            if segments:
+                source = "yt-dlp captions"
+        except Exception as e:  # noqa: BLE001
+            notes.append(f"vtt parse failed: {e}")
     if not segments:
-        raise RuntimeError("Transcript file was empty or unreadable.")
+        try:
+            segments = _yta_segments(url)
+            source = "youtube-transcript-api"
+        except Exception as e:  # noqa: BLE001
+            notes.append(f"youtube-transcript-api: {e}")
+    if not segments:
+        try:
+            segments = _whisper_segments(url, out_dir)
+            source = f"whisper:{os.environ.get('CE_WHISPER_MODEL', 'base')}"
+        except Exception as e:  # noqa: BLE001
+            notes.append(f"whisper: {e}")
+    if not segments:
+        detail = "; ".join(notes) or (sub.stderr[-300:] if sub.stderr else "no captions found")
+        raise RuntimeError("No transcript found. " + detail)
 
-    transcript_path = os.path.join(out_dir, "transcript.json")
-    with open(transcript_path, "w", encoding="utf-8") as f:
-        json.dump(segments, f, ensure_ascii=False, indent=2)
-
-    txt_lines = [
-        f"{int(s['start'] // 60):02d}:{int(s['start'] % 60):02d} | {s['text']}"
-        for s in segments
-    ]
-    txt_path = os.path.join(out_dir, "transcript.txt")
-    with open(txt_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(txt_lines))
-
+    transcript_path, txt_path = _save_transcript(segments, out_dir)
     return {
         "video_id": vid,
         "title": title,
         "channel": channel,
         "duration": duration,
         "segment_count": len(segments),
+        "transcript_source": source,
         "transcript_path": transcript_path,
         "transcript_txt": txt_path,
         "work_dir": out_dir,
@@ -361,6 +439,36 @@ def _starts_clean(segments: List[Dict[str, Any]], i: int) -> tuple[bool, List[st
         if prev_text.endswith((".", "?", "!")) and gap < 2.0:
             return False, ["new sentence starts lowercase"]
     return True, []
+
+
+EXPAND_MAX_SECONDS = 12.0
+EXPAND_MAX_SEGMENTS = 3
+EXPAND_MAX_GAP = 2.5
+
+
+def _expand_candidate_start(segments: List[Dict[str, Any]], i: int) -> tuple[int, float]:
+    """Walk a mid-thought window start backwards onto the lead-in.
+
+    Stops as soon as the new start reads clean, after three segments, after 12
+    seconds, or when the gap between segments shows a real pause. The caller
+    re-fits the window end so the clip keeps its target length.
+    """
+    if _starts_clean(segments, i)[0]:
+        return i, 0.0
+    original = segments[i]["start"]
+    steps = 0
+    while i > 0 and steps < EXPAND_MAX_SEGMENTS:
+        prev = segments[i - 1]
+        gap = segments[i]["start"] - (prev["start"] + prev["duration"])
+        if gap > EXPAND_MAX_GAP:
+            break
+        if original - prev["start"] > EXPAND_MAX_SECONDS:
+            break
+        i -= 1
+        steps += 1
+        if _starts_clean(segments, i)[0]:
+            break
+    return i, round(original - segments[i]["start"], 2)
 
 
 def _build_candidate(segments: List[Dict[str, Any]], i: int, j: int) -> Dict[str, Any]:
@@ -490,8 +598,14 @@ def score_moments(
         j = _window_end(segments, i, min_duration, max_duration, ref_target)
         if j is None:
             continue
-        c = _build_candidate(segments, i, j)
-        c["_i"] = i
+        i2, expanded = _expand_candidate_start(segments, i)
+        if i2 != i:
+            j2 = _window_end(segments, i2, min_duration, max_duration, ref_target)
+            if j2 is not None:
+                j = j2
+        c = _build_candidate(segments, i2, j)
+        c["_i"] = i2
+        c["expanded_seconds"] = expanded
         c["total"] = _score_candidate(c["text"], c["first"], c["duration"],
                                       c.get("clean_start", True))["total"]
         scored.append(c)
@@ -509,6 +623,7 @@ def score_moments(
                 continue
             nc = _build_candidate(segments, c["_i"], j)
             nc["target"] = round(target, 1)
+            nc["expanded_seconds"] = c.get("expanded_seconds", 0.0)
             rebuilt.append(nc)
         scored = rebuilt
 
@@ -838,6 +953,219 @@ def _make_srt(segments: List[Dict[str, Any]], start: float, end: float, path: st
     return idx - 1
 
 
+FACE_MODEL_URL = (
+    "https://github.com/opencv/opencv_zoo/raw/main/models/"
+    "face_detection_yunet/face_detection_yunet_2023mar.onnx"
+)
+
+
+def _face_model_path() -> Optional[str]:
+    """Cache YuNet locally, downloading it once on first use."""
+    path = _plugin_work_dir() / "models" / "face_detection_yunet_2023mar.onnx"
+    if path.exists() and path.stat().st_size > 100_000:
+        return str(path)
+    try:
+        import urllib.request
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".part")
+        urllib.request.urlretrieve(FACE_MODEL_URL, tmp)
+        tmp.replace(path)
+        return str(path)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _face_crop_track(video_path: str, start: float, end: float,
+                     min_samples: int = 9) -> tuple[Optional[str], str]:
+    """Track the largest face across the clip and return a crop x expression.
+
+    Samples roughly every 0.75s (at least min_samples), smooths the centers,
+    and emits a piecewise ffmpeg expression so the 9:16 crop follows the
+    speaker across camera cuts. Returns (None, reason) when no detector or no
+    face is available, so the caller falls back to a center crop.
+    """
+    try:
+        import cv2
+    except Exception as e:  # noqa: BLE001
+        return None, f"opencv unavailable: {e}"
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        return None, "cannot open video"
+    try:
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+        if width <= 0 or height <= 0 or fps <= 0:
+            return None, "unknown frame size"
+        crop_w = height * 9 / 16
+        if crop_w >= width:
+            return "0", "source is already vertical"
+        detector = None
+        cascade = None
+        mode = ""
+        if hasattr(cv2, "FaceDetectorYN_create"):
+            model = _face_model_path()
+            if model:
+                try:
+                    detector = cv2.FaceDetectorYN_create(
+                        model, "", (width, height), 0.6, 0.3, 5000
+                    )
+                    mode = "yunet"
+                except Exception:  # noqa: BLE001
+                    detector = None
+        if detector is None and hasattr(cv2, "CascadeClassifier"):
+            try:
+                cascade = cv2.CascadeClassifier(
+                    cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+                )
+                if cascade.empty():
+                    cascade = None
+                else:
+                    mode = "haar"
+            except Exception:  # noqa: BLE001
+                cascade = None
+        if detector is None and cascade is None:
+            return None, f"no face detector in cv2 {cv2.__version__}"
+
+        duration = max(0.1, end - start)
+        interval = min(0.75, duration / max(1, min_samples))
+        step = max(1, int(round(fps * interval)))
+        cap.set(cv2.CAP_PROP_POS_MSEC, start * 1000.0)
+        times: List[float] = []
+        centers: List[Optional[float]] = []
+        idx = 0
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            t_abs = start + idx / fps
+            if t_abs > end:
+                break
+            if idx % step == 0:
+                center = None
+                if detector is not None:
+                    _rv, faces = detector.detect(frame)
+                    if faces is not None and len(faces) > 0:
+                        best = max(faces, key=lambda f: float(f[2]) * float(f[3]))
+                        if float(best[-1]) >= 0.6:
+                            center = float(best[0]) + float(best[2]) / 2
+                else:
+                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                    gray = cv2.equalizeHist(gray)
+                    faces = cascade.detectMultiScale(
+                        gray, scaleFactor=1.1, minNeighbors=5, minSize=(60, 60)
+                    )
+                    if len(faces) > 0:
+                        x, y, w, h = max(faces, key=lambda r: int(r[2]) * int(r[3]))
+                        center = float(x) + float(w) / 2
+                times.append(round(t_abs - start, 2))
+                centers.append(center)
+            idx += 1
+        if not times or all(c is None for c in centers):
+            return None, "no faces found"
+        first = next(c for c in centers if c is not None)
+        filled: List[float] = []
+        last = first
+        for c in centers:
+            last = c if c is not None else last
+            filled.append(last)
+        smoothed = []
+        for i in range(len(filled)):
+            window = filled[max(0, i - 1):i + 2]
+            smoothed.append(sorted(window)[len(window) // 2])
+        max_x = int(round(width - crop_w))
+        xs = [max(0, min(max_x, int(round(c - crop_w / 2)))) for c in smoothed]
+        if len(xs) == 1:
+            return str(xs[0]), f"{mode} face in {len(times)} samples"
+        parts = []
+        for i in range(len(times) - 1):
+            parts.append(f"if(lt(t,{times[i + 1]:.2f}),{xs[i]},")
+        expr = "".join(parts) + str(xs[-1]) + ")" * len(parts)
+        spread = int(max(smoothed) - min(smoothed))
+        return expr, f"{mode} face in {len(times)} samples, {spread}px travel"
+    finally:
+        cap.release()
+
+
+def _verify_clip(ffmpeg: str, path: str, expected_dur: float, orient: str,
+                 srt_path: Optional[str], check_loudness: bool) -> Dict[str, Any]:
+    """Probe a finished clip: duration, resolution, audio, subtitles, loudness,
+    and three sampled frames that are not black."""
+    checks: Dict[str, Any] = {}
+    notes: List[str] = []
+    if not os.path.exists(path) or os.path.getsize(path) < 10_000:
+        return {"ok": False, "checks": {"file": False}, "notes": ["missing or tiny file"]}
+    checks["file"] = True
+    probe = shutil.which("ffprobe")
+    if not probe:
+        return {"ok": False, "checks": checks, "notes": ["ffprobe not found"]}
+    r = subprocess.run(
+        [probe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
+        capture_output=True, text=True, timeout=120,
+    )
+    try:
+        data = json.loads(r.stdout)
+    except Exception:
+        return {"ok": False, "checks": checks, "notes": ["ffprobe output unreadable"]}
+    dur = float((data.get("format") or {}).get("duration") or 0)
+    checks["duration"] = abs(dur - expected_dur) <= 0.75
+    streams = data.get("streams") or []
+    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    checks["audio"] = audio is not None
+    if video:
+        w, h = int(video.get("width") or 0), int(video.get("height") or 0)
+        want = (1920, 1080) if orient == "h" else (1080, 1920)
+        checks["resolution"] = (w, h) == want
+        notes.append(f"{w}x{h}")
+    else:
+        checks["resolution"] = False
+    if srt_path:
+        checks["subtitles"] = os.path.exists(srt_path) and os.path.getsize(srt_path) > 20
+    if check_loudness:
+        try:
+            lr = subprocess.run(
+                [ffmpeg, "-hide_banner", "-nostats", "-i", path,
+                 "-af", "loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json",
+                 "-f", "null", "-"],
+                capture_output=True, text=True, timeout=180,
+            )
+            m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", lr.stderr, re.S)
+            if m:
+                li = float(json.loads(m.group(0)).get("input_i", "nan"))
+                checks["loudness"] = abs(li + 14.0) <= 2.0
+                notes.append(f"{li:.1f} LUFS")
+            else:
+                checks["loudness"] = False
+                notes.append("loudness unreadable")
+        except Exception as e:  # noqa: BLE001
+            checks["loudness"] = False
+            notes.append(f"loudness check failed: {e}")
+    tmp = tempfile.mkdtemp(prefix="ce-verify-", dir=os.path.dirname(path))
+    try:
+        try:
+            from PIL import Image, ImageStat
+            means = []
+            for frac in (0.1, 0.5, 0.9):
+                t = max(0.0, expected_dur * frac)
+                fp = os.path.join(tmp, f"f{int(frac * 100)}.png")
+                sr = subprocess.run(
+                    [ffmpeg, "-y", "-v", "error", "-ss", f"{t:.2f}", "-i", path,
+                     "-frames:v", "1", fp],
+                    capture_output=True, text=True, timeout=120,
+                )
+                if sr.returncode == 0 and os.path.exists(fp):
+                    means.append(ImageStat.Stat(Image.open(fp).convert("L")).mean[0])
+            checks["frames"] = bool(means) and max(means) > 10
+            if means:
+                notes.append(f"frame brightness {min(means):.0f}-{max(means):.0f}")
+        except Exception:
+            notes.append("frame check skipped")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return {"ok": all(bool(v) for v in checks.values()), "checks": checks, "notes": notes}
+
+
 def cut_clips(
     video_path: str,
     clips: List[Dict[str, Any]],
@@ -848,9 +1176,13 @@ def cut_clips(
     normalize_loudness: bool = True,
     words_per_cue: int = DEFAULT_WORDS_PER_CUE,
     max_size_mb: float = DEFAULT_MAX_MB,
+    face_crop: bool = True,
+    face_samples: int = 9,
+    verify: bool = True,
 ) -> List[Dict[str, Any]]:
     """Cut clips from a source video with ffmpeg: word-chunked subtitles,
-    loudness normalization, optional head/tail silence trim, size cap."""
+    loudness normalization, optional head/tail silence trim, size cap,
+    face-aware vertical crop, and an output verification probe."""
     ffmpeg = _ffmpeg()
     video_path = os.path.abspath(video_path)
     out_dir = _resolve_out_dir(out_dir)
@@ -873,26 +1205,31 @@ def cut_clips(
         n = 0
         if do_subs and segments:
             n = _make_srt(segments, start, end, srt, words_per_cue)
+        crop_expr = None
+        crop_note = "center"
+        if orient == "v" and face_crop:
+            crop_expr, crop_note = _face_crop_track(video_path, start, end, face_samples)
         if orient == "v":
-            base_vf = "crop=ih*9/16:ih,scale=1080:1920"
+            if crop_expr is None:
+                crop_filter = "crop=ih*9/16:ih,scale=1080:1920"
+            else:
+                crop_filter = (
+                    "crop=w=ih*9/16:h=ih:x='" + crop_expr + "':y=0,scale=1080:1920"
+                )
+            font = 20
         else:
-            base_vf = "scale=1920:1080"
+            crop_filter = "scale=1920:1080"
+            font = 22
         sub_arg = _escape_filter_path(os.path.basename(srt))
         if do_subs and segments and os.path.exists(srt) and os.path.getsize(srt) > 0:
-            if orient == "v":
-                vf = (
-                    f"subtitles={sub_arg}:force_style='FontSize=20,"
-                    "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,Shadow=1',"
-                    "crop=ih*9/16:ih,scale=1080:1920"
-                )
-            else:
-                vf = (
-                    f"subtitles={sub_arg}:force_style='FontSize=22,"
-                    "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,Shadow=1',"
-                    "scale=1920:1080"
-                )
+            style = (
+                f"FontSize={font},"
+                "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,Shadow=1,"
+                "MarginL=60,MarginR=60,MarginV=50"
+            )
+            vf = crop_filter + f",subtitles={sub_arg}:force_style='{style}'"
         else:
-            vf = base_vf
+            vf = crop_filter
         cmd = [
             ffmpeg, "-y", "-ss", f"{start:.3f}", "-i", video_path, "-t", f"{dur:.3f}",
             "-vf", vf,
@@ -905,6 +1242,13 @@ def cut_clips(
         ]
         r = subprocess.run(cmd, capture_output=True, text=True, cwd=out_dir)
         size = _enforce_size(ffmpeg, out, dur, max_size_mb) if r.returncode == 0 else None
+        verification = None
+        if verify and r.returncode == 0:
+            verification = _verify_clip(
+                ffmpeg, out, dur, orient,
+                srt if (do_subs and segments) else None,
+                normalize_loudness,
+            )
         results.append({
             "label": label,
             "orientation": orient,
@@ -914,6 +1258,11 @@ def cut_clips(
             "silence_trimmed": round((start - raw_start) + (raw_end - end), 2) if trim_silence else 0.0,
             "subs": n if do_subs else 0,
             "size_mb": round(size / (1024 * 1024), 2) if size else None,
+            "crop_x": None if crop_expr is None else ("tracked" if len(crop_expr) > 40 else crop_expr),
+            "crop_mode": "face" if crop_expr is not None else "center",
+            "crop_note": crop_note,
+            "verified": bool(verification and verification["ok"]),
+            "verify": verification,
             "output": out if r.returncode == 0 else None,
             "error": r.stderr[-400:] if r.returncode != 0 else None,
         })
@@ -969,6 +1318,7 @@ def run(
         },
         "transcript": {
             "segment_count": transcript["segment_count"],
+            "source": transcript.get("transcript_source", ""),
             "path": transcript["transcript_path"],
             "txt_path": transcript["transcript_txt"],
             "work_dir": transcript["work_dir"],
@@ -981,6 +1331,10 @@ def run(
                 "duration": c["duration"],
                 "scores": c["scores"],
                 "total": c["total"],
+                "clean_start": c.get("clean_start"),
+                "expanded_seconds": c.get("expanded_seconds", 0.0),
+                "judge": c.get("judge"),
+                "pairwise_wins": c.get("pairwise_wins"),
                 "text": c["text"][:600],
                 "copy": c["copy"],
             }
