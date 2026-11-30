@@ -157,6 +157,7 @@ def _handle_run(args: dict, **kw) -> str:
             min_duration=float(args.get("min_duration", 50)),
             max_duration=float(args.get("max_duration", 90)),
             target_duration=(float(args["target_duration"]) if args.get("target_duration") else None),
+            published_url=args.get("published_url") or "",
         )
     return _dispatch(run, "ce_run", "Failed to run the pipeline")
 
@@ -238,6 +239,7 @@ RUN_SCHEMA = {
             "min_duration": {"type": "number", "description": "Minimum clip length in seconds. Default 50."},
             "max_duration": {"type": "number", "description": "Maximum clip length in seconds. Default 90."},
             "target_duration": {"type": "number", "description": "Force one fixed clip length. Omit to vary length with each moment's score inside [min,max]."},
+            "published_url": {"type": "string", "description": "The PUBLISHED clip URL, only if the clip is already live. Omit for a pre-publish draft; the copy then leaves the link out instead of linking the source video."},
         },
         "required": ["url"],
     },

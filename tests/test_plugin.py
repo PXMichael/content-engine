@@ -165,3 +165,55 @@ def test_chunk_words_groups_and_handles_edges():
     assert eng._chunk_words("short", 10) == ["short"]
     # n <= 0 falls back to one chunk, never a crash.
     assert eng._chunk_words("a b c", 0) == ["a b c"]
+
+
+def test_first_sentence_never_cuts_mid_thought():
+    eng = _load_engine()
+    text = ("You received your original training as part of the Army's remote viewing program, "
+            "which was a top secret program at the time. John Smith was your main trainer.")
+    hook = eng._first_sentence(text)
+    assert hook.endswith(".")
+    assert "at the time." in hook
+    assert not hook.endswith(" at the")
+
+    # A very long single sentence is cut at a clause boundary and closed.
+    long = ("This is a long opening clause with plenty of detail, and then it keeps going "
+            "for a very long time without any full stop until the final word of the sentence")
+    out = eng._first_sentence(long)
+    assert len(out) <= eng.COPY_HOOK_MAX + 1
+    assert out.endswith(".")
+
+
+def _fake_run(monkeypatch, eng, published_url=""):
+    transcript = {
+        "video_id": "abc",
+        "title": "Test Episode",
+        "channel": "Test",
+        "duration": "1:00",
+        "segment_count": 1,
+        "transcript_path": "t.json",
+        "transcript_txt": "t.txt",
+        "work_dir": ".",
+        "segments": [{"start": 0.0, "duration": 5.0, "text": "The 1947 Roswell incident was not a weather balloon."}],
+    }
+    monkeypatch.setattr(eng, "fetch_transcript", lambda url, out_dir=None: transcript)
+    monkeypatch.setattr(eng, "score_moments", lambda *a, **k: [{
+        "id": "C01", "start": 0.0, "end": 60.0, "duration": 60.0,
+        "scores": {"total": 16}, "total": 16,
+        "text": "The 1947 Roswell incident was not a weather balloon. John Smith saw the craft.",
+    }])
+    return eng.run("https://youtu.be/sourcevid", platforms=["x", "facebook"], published_url=published_url)
+
+
+def test_run_copy_never_links_the_source_video(monkeypatch):
+    eng = _load_engine()
+    out = _fake_run(monkeypatch, eng)
+    assert "sourcevid" not in out["copy"]["C01"]["x"]
+    assert "sourcevid" not in out["copy"]["C01"]["facebook"]
+
+
+def test_run_copy_links_a_published_clip_url(monkeypatch):
+    eng = _load_engine()
+    out = _fake_run(monkeypatch, eng, published_url="https://youtu.be/published123")
+    assert "published123" in out["copy"]["C01"]["x"]
+    assert "published123" in out["copy"]["C01"]["facebook"]

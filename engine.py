@@ -466,6 +466,10 @@ def score_moments(
 # Copy
 # ---------------------------------------------------------------------------
 
+COPY_HOOK_MAX = 220
+COPY_FACT_MAX = 160
+
+
 def _excerpt(text: str, limit: int) -> str:
     text = " ".join(text.split())
     if len(text) <= limit:
@@ -473,13 +477,32 @@ def _excerpt(text: str, limit: int) -> str:
     return text[:limit].rsplit(" ", 1)[0].rstrip(".,;:")
 
 
+def _trim_clause(sentence: str, limit: int) -> str:
+    """Trim to the last natural clause boundary at or before *limit*.
+
+    Copy must never end on a dangling word ("...a top secret program at the").
+    When a sentence is too long, cut at the last comma, semicolon or colon so
+    the result reads as a finished clause, and close it with a period.
+    """
+    s = " ".join(sentence.split()).strip()
+    if not s:
+        return s
+    if len(s) <= limit:
+        return s if s[-1:] in ".!?" else s + "."
+    window = s[:limit]
+    cut = max(window.rfind(", "), window.rfind("; "), window.rfind(": "))
+    if cut >= 60:
+        return window[:cut].rstrip(" ,;:") + "."
+    return window.rsplit(" ", 1)[0].rstrip(" ,;:") + "."
+
+
 def _first_sentence(text: str) -> str:
-    """First complete sentence with at least 4 words, capped."""
+    """First complete sentence with at least 4 words, never cut mid-thought."""
     for m in re.finditer(r"[^.!?]+[.!?]", text):
         s = m.group(0).strip()
         if len(s.split()) >= 4:
-            return _excerpt(s, 120)
-    return _excerpt(text, 120)
+            return _trim_clause(s, COPY_HOOK_MAX)
+    return _trim_clause(text.strip(), COPY_HOOK_MAX)
 
 
 def _key_fact(text: str, hook: str) -> str:
@@ -492,7 +515,7 @@ def _key_fact(text: str, hook: str) -> str:
         if (_NUMBER_RE.search(s) or _NAME_RE.search(s)) and len(s) <= 160:
             if len(s) > len(best):
                 best = s
-    return _excerpt(best, 120) if best else ""
+    return _trim_clause(best, COPY_FACT_MAX) if best else ""
 
 
 def write_copy(
@@ -801,11 +824,16 @@ def run(
     min_duration: float = 50,
     max_duration: float = 90,
     target_duration: Optional[float] = None,
+    published_url: str = "",
 ) -> Dict[str, Any]:
     """Full pipeline: fetch transcript, score moments, write copy.
 
     Returns {video, transcript, clips, copy}. Clips carry the text needed for
     the agent to write final copy; the copy block is a deterministic first draft.
+
+    The copy draft links only a PUBLISHED clip URL. The source video URL is not
+    a clip link, so it is never injected; pass published_url after the clip is
+    live (or call ce_write_copy with the live URL).
     """
     t0 = time.time()
     transcript = fetch_transcript(url, out_dir=out_dir)
@@ -813,7 +841,7 @@ def run(
     clips = score_moments(segments, min_duration, max_duration, count, 60, target_duration)
     copy: Dict[str, Any] = {}
     for c in clips:
-        c["copy"] = write_copy(c["text"], platforms, url=url, title=transcript.get("title", ""))
+        c["copy"] = write_copy(c["text"], platforms, url=published_url, title=transcript.get("title", ""))
         copy[c["id"]] = c["copy"]
     return {
         "video": {
