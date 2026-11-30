@@ -36,6 +36,8 @@ def main() -> int:
     ap.add_argument("--model", default=judge_mod.DEFAULT_MODEL)
     ap.add_argument("--pool", type=int, default=24, help="candidates to generate and judge")
     ap.add_argument("--count", type=int, default=6, help="top clips to show")
+    ap.add_argument("--min-score", type=float, default=None,
+                    help="minimum judge score to keep a clip (default 18 on the 25 scale)")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
 
@@ -71,11 +73,15 @@ def main() -> int:
             failures.append(f"batch {i // judge_mod.BATCH + 1}: {e}")
             print(f"  batch {i // judge_mod.BATCH + 1} failed: {e}", flush=True)
 
+    floor = engine.JUDGE_MIN_SCORE if args.min_score is None else float(args.min_score)
     for c in pool:
         c["judge"] = verdicts.get(c["id"])
+        if c["judge"] and not c.get("clean_start", True):
+            c["judge"]["clean_penalty"] = 2
+            c["judge"]["total"] = max(1, c["judge"]["total"] - 2)
 
     kw_rank = sorted(pool, key=lambda c: c.get("total", 0), reverse=True)
-    judged = [c for c in pool if c.get("judge")]
+    judged = [c for c in pool if c.get("judge") and c["judge"]["total"] >= floor]
     judge_rank = sorted(judged, key=lambda c: (c["judge"]["total"], c.get("total", 0)), reverse=True)
 
     print()
@@ -93,6 +99,7 @@ def main() -> int:
     j_ids = {c["id"] for c in judge_rank[:args.count]}
     print()
     print(f"overlap in top {args.count}: {len(kw_ids & j_ids)}/{args.count}")
+    print(f"floor: {floor}/25 | judged kept: {len(judge_rank)}/{len(pool)}")
     if failures:
         print("judge failures:", "; ".join(failures))
 

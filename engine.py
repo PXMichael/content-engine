@@ -321,9 +321,52 @@ def _window_end(segments: List[Dict[str, Any]], i: int, lo: float, hi: float,
     return best_j
 
 
+_CONTINUATION_WORDS = {
+    "and", "but", "so", "because", "which", "that", "was", "were", "is", "are",
+    "it", "this", "these", "those", "they", "them", "he", "she", "we", "you",
+    "i", "then", "also", "or", "if", "when", "while", "as", "at", "to", "of",
+    "for", "with", "know", "yeah", "um", "uh", "right", "guess", "mean", "see",
+    "think", "actually", "really", "like",
+}
+
+
+def _starts_clean(segments: List[Dict[str, Any]], i: int) -> tuple[bool, List[str]]:
+    """Decide from text alone whether a window opens on a complete thought.
+
+    The signal is deliberately conservative, because auto-captions carry little
+    punctuation. A lowercase first word that is a continuation word ("was",
+    "that's", "know") is the reliable case. A lowercase start immediately after
+    a finished sentence is the second case. Everything else counts as clean.
+    """
+    text = str(segments[i].get("text", "")).strip()
+    m = re.search(r"[A-Za-z0-9']+", text)
+    if not m:
+        return False, ["no speech at the window start"]
+    word = m.group(0)
+    if not word[0].isalpha():
+        return True, []  # starts on a number, such as a year
+    if word[0].isupper():
+        return True, []
+    low = word.lower()
+    for suffix in ("'s", "'re", "'m", "'ll", "'ve", "'d"):
+        if low.endswith(suffix):
+            low = low[: -len(suffix)]
+            break
+    if low in _CONTINUATION_WORDS:
+        return False, [f"starts mid-thought with '{word}'"]
+    if i > 0:
+        prev = segments[i - 1]
+        prev_text = str(prev.get("text", "")).strip()
+        gap = segments[i]["start"] - (prev["start"] + prev["duration"])
+        if prev_text.endswith((".", "?", "!")) and gap < 2.0:
+            return False, ["new sentence starts lowercase"]
+    return True, []
+
+
 def _build_candidate(segments: List[Dict[str, Any]], i: int, j: int) -> Dict[str, Any]:
     start = segments[i]["start"]
     end = segments[j]["start"] + segments[j]["duration"]
+    clean, issues = _starts_clean(segments, i)
     return {
         "start": round(start, 2),
         "end": round(end, 2),
@@ -331,6 +374,8 @@ def _build_candidate(segments: List[Dict[str, Any]], i: int, j: int) -> Dict[str
         "text": " ".join(s["text"] for s in segments[i:j + 1]),
         "first": segments[i]["text"].strip(),
         "last": segments[j]["text"].strip(),
+        "clean_start": clean,
+        "start_issues": issues,
     }
 
 
@@ -345,7 +390,8 @@ def _make_candidates(segments: List[Dict[str, Any]], lo: float, hi: float, strid
     return out
 
 
-def _score_candidate(text: str, first: str, duration: float) -> Dict[str, int]:
+def _score_candidate(text: str, first: str, duration: float,
+                     clean: bool = True) -> Dict[str, int]:
     """Deterministic 1-5 scoring on four criteria, max 20."""
     first_lower = first.lower()
     text_lower = text.lower()
@@ -394,6 +440,8 @@ def _score_candidate(text: str, first: str, duration: float) -> Dict[str, int]:
         length_bonus = 1
 
     total = hook + completeness + standalone + visual + length_bonus
+    if not clean:
+        total = max(1, total - 1)
     return {
         "hook": hook,
         "completeness": completeness,
@@ -402,6 +450,9 @@ def _score_candidate(text: str, first: str, duration: float) -> Dict[str, int]:
         "length_bonus": length_bonus,
         "total": total,
     }
+
+
+JUDGE_MIN_SCORE = 18.0
 
 
 def score_moments(
@@ -414,6 +465,7 @@ def score_moments(
     judge_model: str = "",
     judge_pool: int = 24,
     title: str = "",
+    min_score: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     """Score candidates and return the top N non-overlapping.
 
@@ -438,7 +490,8 @@ def score_moments(
             continue
         c = _build_candidate(segments, i, j)
         c["_i"] = i
-        c["total"] = _score_candidate(c["text"], c["first"], c["duration"])["total"]
+        c["total"] = _score_candidate(c["text"], c["first"], c["duration"],
+                                      c.get("clean_start", True))["total"]
         scored.append(c)
 
     if target_duration is None and scored:
@@ -458,7 +511,8 @@ def score_moments(
         scored = rebuilt
 
     for c in scored:
-        c["scores"] = _score_candidate(c["text"], c["first"], c["duration"])
+        c["scores"] = _score_candidate(c["text"], c["first"], c["duration"],
+                                       c.get("clean_start", True))
         c["total"] = c["scores"]["total"]
     scored.sort(key=lambda x: x["total"], reverse=True)
 
@@ -481,14 +535,22 @@ def score_moments(
                 import judge as judge_mod
             verdicts = judge_mod.judge_candidates(judge_model, picked, title=title)
             for c in picked:
-                c["judge"] = verdicts.get(c["id"])
+                v = verdicts.get(c["id"])
+                if v and not c.get("clean_start", True):
+                    v["clean_penalty"] = 2
+                    v["total"] = max(1, v["total"] - 2)
+                    v["reason"] = (str(v.get("reason", "")) + " [deterministic clean-start penalty -2]").strip()
+                c["judge"] = v
             judged = [c for c in picked if c.get("judge")]
-            rest = [c for c in picked if not c.get("judge")]
-            judged.sort(key=lambda c: (c["judge"]["total"], c["total"]), reverse=True)
             if judged:
-                picked = judged + rest
+                floor = JUDGE_MIN_SCORE if min_score is None else float(min_score)
+                judged = [c for c in judged if c["judge"]["total"] >= floor]
+                judged.sort(key=lambda c: (c["judge"]["total"], c["total"]), reverse=True)
+                picked = judged
         except Exception as e:  # noqa: BLE001 - never lose the keyword ranking
             logger.warning("Clip judge failed, keeping keyword rank: %s", e)
+    elif min_score is not None:
+        picked = [c for c in picked if c["total"] >= float(min_score)]
 
     return picked[:count]
 
@@ -858,6 +920,7 @@ def run(
     published_url: str = "",
     judge_model: str = "",
     judge_pool: int = 24,
+    min_score: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Full pipeline: fetch transcript, score moments, write copy.
 
@@ -873,7 +936,7 @@ def run(
     segments = transcript["segments"]
     clips = score_moments(segments, min_duration, max_duration, count, 60, target_duration,
                           judge_model=judge_model, judge_pool=judge_pool,
-                          title=transcript.get("title", ""))
+                          title=transcript.get("title", ""), min_score=min_score)
     copy: Dict[str, Any] = {}
     for c in clips:
         c["copy"] = write_copy(c["text"], platforms, url=published_url, title=transcript.get("title", ""))

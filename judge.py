@@ -17,8 +17,8 @@ from typing import Any, Dict, List
 
 OLLAMA = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
 DEFAULT_MODEL = os.environ.get("CLIP_JUDGE_MODEL", "qwen3.5:4b-hermes")
-BATCH = 6
-MAX_CHARS = 700
+BATCH = 4
+MAX_CHARS = 500
 
 SCHEMA = {
     "type": "object",
@@ -80,47 +80,68 @@ def _candidate_block(cands: List[Dict[str, Any]]) -> str:
 
 def judge_batch(model: str, cands: List[Dict[str, Any]], title: str = "",
                 ollama_url: str = "") -> Dict[str, Dict[str, Any]]:
-    """Judge up to BATCH candidates. Returns {id: score dict}."""
-    user = (f"EPISODE: {title}\n\n" if title else "") + "CANDIDATES:\n\n" + _candidate_block(cands)
-    body = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": RUBRIC},
-            {"role": "user", "content": user},
-        ],
-        "stream": False,
-        "think": False,
-        "format": SCHEMA,
-        "options": {"temperature": 0.1, "seed": 42, "num_ctx": 16384, "num_predict": 1200},
-        "keep_alive": "10m",
-    }
-    r = _post("/api/chat", body, ollama_url=ollama_url)
-    content = (r.get("message") or {}).get("content") or ""
-    data = json.loads(content)
+    """Judge up to BATCH candidates, retrying any ids the model skipped.
+
+    Small local models sometimes return a partial JSON object. Missing ids are
+    re-asked once with an explicit list, so a batch never silently returns half
+    the rows.
+    """
     out: Dict[str, Dict[str, Any]] = {}
-    for row in data.get("scores", []):
-        cid = str(row.get("id", "")).strip()
-        if not cid:
-            continue
-        vals = [int(row.get(k, 1)) for k in
-                ("hook", "completeness", "standalone", "payoff", "starts_clean")]
-        vals = [max(1, min(5, v)) for v in vals]
-        out[cid] = {
-            "hook": vals[0],
-            "completeness": vals[1],
-            "standalone": vals[2],
-            "payoff": vals[3],
-            "starts_clean": vals[4],
-            "total": sum(vals),
-            "reason": str(row.get("reason", ""))[:200],
+    pending = list(cands)
+    for attempt in range(2):
+        if not pending:
+            break
+        ids = [c["id"] for c in pending]
+        user = (f"EPISODE: {title}\n\n" if title else "") + "CANDIDATES:\n\n" + _candidate_block(pending)
+        user += (f"\n\nReturn exactly {len(ids)} rows, one for each id: "
+                 + ", ".join(ids) + ". Every id needs a row.")
+        if attempt:
+            user += "\nReturn valid JSON only. Do not stop until every id has a row."
+        body = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": RUBRIC},
+                {"role": "user", "content": user},
+            ],
+            "stream": False,
+            "think": False,
+            "format": SCHEMA,
+            "options": {"temperature": 0.1, "seed": 42, "num_ctx": 16384, "num_predict": 1200},
+            "keep_alive": "10m",
         }
+        try:
+            r = _post("/api/chat", body, ollama_url=ollama_url)
+            content = (r.get("message") or {}).get("content") or ""
+            data = json.loads(content)
+        except Exception:
+            continue
+        for row in data.get("scores", []):
+            cid = str(row.get("id", "")).strip()
+            if not cid or cid not in ids:
+                continue
+            vals = [int(row.get(k, 1)) for k in
+                    ("hook", "completeness", "standalone", "payoff", "starts_clean")]
+            vals = [max(1, min(5, v)) for v in vals]
+            out[cid] = {
+                "hook": vals[0],
+                "completeness": vals[1],
+                "standalone": vals[2],
+                "payoff": vals[3],
+                "starts_clean": vals[4],
+                "total": sum(vals),
+                "reason": str(row.get("reason", ""))[:200],
+            }
+        pending = [c for c in pending if c["id"] not in out]
     return out
 
 
 def judge_candidates(model: str, cands: List[Dict[str, Any]], title: str = "",
                      ollama_url: str = "", batch: int = BATCH) -> Dict[str, Dict[str, Any]]:
-    """Judge all candidates in batches. Raises on a failed batch."""
+    """Judge all candidates in batches, then retry any ids still missing."""
     out: Dict[str, Dict[str, Any]] = {}
     for i in range(0, len(cands), batch):
         out.update(judge_batch(model, cands[i:i + batch], title, ollama_url))
+    missing = [c for c in cands if c["id"] not in out]
+    if missing:
+        out.update(judge_batch(model, missing, title, ollama_url))
     return out

@@ -238,7 +238,7 @@ def test_score_moments_judge_reranks_the_pool(monkeypatch):
 
     monkeypatch.setattr(judge_mod, "judge_candidates", fake_judge)
     clips = eng.score_moments(_segments_for_judge(), 45, 60, count=3,
-                              judge_model="fake", judge_pool=8)
+                              judge_model="fake", judge_pool=8, min_score=0)
     assert len(clips) == 3
     assert len(seen) >= 8
     assert clips[0]["id"] == seen[-1]
@@ -255,7 +255,7 @@ def test_score_moments_judge_failure_keeps_keyword_rank(monkeypatch):
 
     monkeypatch.setattr(judge_mod, "judge_candidates", boom)
     clips = eng.score_moments(_segments_for_judge(), 45, 60, count=3,
-                              judge_model="fake", judge_pool=8)
+                              judge_model="fake", judge_pool=8, min_score=0)
     assert [c["id"] for c in clips] == [c["id"] for c in baseline]
     assert all("judge" not in c for c in clips)
 
@@ -274,3 +274,82 @@ def test_judge_batch_clamps_out_of_range_scores(monkeypatch):
     assert out["C01"]["hook"] == 5
     assert out["C01"]["completeness"] == 1
     assert out["C01"]["total"] == 18
+
+
+def test_starts_clean_is_deterministic():
+    eng = _load_engine()
+    mid_thought = [{"start": 0.0, "duration": 2.0, "text": "So I asked about the program."},
+                   {"start": 2.0, "duration": 2.0,
+                    "text": "was that when I was a kid I loved science fiction stories?"}]
+    ok, issues = eng._starts_clean(mid_thought, 1)
+    assert ok is False
+    assert "was" in issues[0]
+
+    date_start = [{"start": 0.0, "duration": 2.0, "text": "1977 was the beginning of the Army program."}]
+    assert eng._starts_clean(date_start, 0) == (True, [])
+
+    after_sentence = [{"start": 0.0, "duration": 2.0, "text": "He joined the program."},
+                      {"start": 2.1, "duration": 2.0, "text": "then he moved to Maryland."}]
+    ok, issues = eng._starts_clean(after_sentence, 1)
+    assert ok is False
+
+
+def test_clean_start_penalty_is_deterministic(monkeypatch):
+    eng = _load_engine()
+    import judge as judge_mod
+    segments = [{"start": float(i), "duration": 5.0,
+                 "text": f"was the thing number {i} about 1947 and John Smith"}
+                for i in range(0, 600, 5)]
+
+    def generous(model, cands, title="", **kw):
+        return {c["id"]: {"hook": 5, "completeness": 5, "standalone": 5, "payoff": 5,
+                          "starts_clean": 5, "total": 25, "reason": ""} for c in cands}
+
+    monkeypatch.setattr(judge_mod, "judge_candidates", generous)
+    clips = eng.score_moments(segments, 45, 60, count=3, judge_model="fake", judge_pool=6)
+    assert clips
+    for c in clips:
+        assert c["clean_start"] is False
+        assert c["judge"]["clean_penalty"] == 2
+        assert c["judge"]["total"] == 23
+
+
+def test_score_floor_drops_weak_judged_clips(monkeypatch):
+    eng = _load_engine()
+    import judge as judge_mod
+    segments = [{"start": float(i), "duration": 5.0,
+                 "text": f"Segment number {i} covers 1947 and John Smith."}
+                for i in range(0, 600, 5)]
+
+    def descending(model, cands, title="", **kw):
+        return {c["id"]: {"hook": 4, "completeness": 4, "standalone": 4, "payoff": 4,
+                          "starts_clean": 4, "total": 20 - i, "reason": ""}
+                for i, c in enumerate(cands)}
+
+    monkeypatch.setattr(judge_mod, "judge_candidates", descending)
+    clips = eng.score_moments(segments, 45, 60, count=6, judge_model="fake", judge_pool=10)
+    assert 0 < len(clips) < 6
+    assert all(c["judge"]["total"] >= eng.JUDGE_MIN_SCORE for c in clips)
+    assert [c["judge"]["total"] for c in clips] == [20, 19, 18]
+
+    stricter = eng.score_moments(segments, 45, 60, count=6, judge_model="fake",
+                                 judge_pool=10, min_score=19)
+    assert [c["judge"]["total"] for c in stricter] == [20, 19]
+
+
+def test_partial_judge_does_not_pad_with_unjudged(monkeypatch):
+    eng = _load_engine()
+    import judge as judge_mod
+    segments = [{"start": float(i), "duration": 5.0,
+                 "text": f"Segment number {i} covers 1947 and John Smith."}
+                for i in range(0, 600, 5)]
+
+    def only_first(model, cands, title="", **kw):
+        c = cands[0]
+        return {c["id"]: {"hook": 4, "completeness": 4, "standalone": 4, "payoff": 4,
+                          "starts_clean": 4, "total": 20, "reason": ""}}
+
+    monkeypatch.setattr(judge_mod, "judge_candidates", only_first)
+    clips = eng.score_moments(segments, 45, 60, count=6, judge_model="fake", judge_pool=8)
+    assert len(clips) == 1
+    assert clips[0]["judge"]["total"] == 20

@@ -1,7 +1,7 @@
 name: content-engine
 label: Content Engine
 kind: standalone
-version: "0.3.4"
+version: "0.3.5"
 author: PXMichael
 homepage: https://github.com/PXMichael/content-engine
 license: MIT
