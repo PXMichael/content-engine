@@ -353,3 +353,69 @@ def test_partial_judge_does_not_pad_with_unjudged(monkeypatch):
     clips = eng.score_moments(segments, 45, 60, count=6, judge_model="fake", judge_pool=8)
     assert len(clips) == 1
     assert clips[0]["judge"]["total"] == 20
+
+
+def _absolute_judge(monkeypatch, eng):
+    import judge as judge_mod
+
+    def fake(model, cands, title="", **kw):
+        return {c["id"]: {"hook": 4, "completeness": 4, "standalone": 4, "payoff": 4,
+                          "starts_clean": 4, "total": 24 - i, "reason": ""}
+                for i, c in enumerate(cands)}
+
+    monkeypatch.setattr(judge_mod, "judge_candidates", fake)
+    return judge_mod
+
+
+def test_pairwise_wins_decide_the_order(monkeypatch):
+    eng = _load_engine()
+    judge_mod = _absolute_judge(monkeypatch, eng)
+    seen = []
+
+    def fake_wins(model, cands, title="", **kw):
+        seen.extend(c["id"] for c in cands)
+        return {c["id"]: i for i, c in enumerate(cands)}
+
+    monkeypatch.setattr(judge_mod, "rank_pairwise", fake_wins)
+    clips = eng.score_moments(_segments_for_judge(), 45, 60, count=3, judge_model="fake",
+                              judge_pool=10, pairwise_pool=4)
+    assert clips[0]["id"] == seen[-1]
+    assert clips[0]["pairwise_wins"] == len(seen) - 1
+
+
+def test_pairwise_disabled_uses_absolute_order(monkeypatch):
+    eng = _load_engine()
+    judge_mod = _absolute_judge(monkeypatch, eng)
+
+    def never(model, cands, title="", **kw):
+        raise AssertionError("pairwise must not run when disabled")
+
+    monkeypatch.setattr(judge_mod, "rank_pairwise", never)
+    clips = eng.score_moments(_segments_for_judge(), 45, 60, count=3, judge_model="fake",
+                              judge_pool=10, pairwise=False)
+    assert clips[0]["id"] == "C01"
+    assert "pairwise_wins" not in clips[0]
+
+
+def test_pairwise_failure_keeps_absolute_order(monkeypatch):
+    eng = _load_engine()
+    judge_mod = _absolute_judge(monkeypatch, eng)
+
+    def boom(model, cands, title="", **kw):
+        raise RuntimeError("pairwise down")
+
+    monkeypatch.setattr(judge_mod, "rank_pairwise", boom)
+    clips = eng.score_moments(_segments_for_judge(), 45, 60, count=3, judge_model="fake",
+                              judge_pool=10)
+    assert clips[0]["id"] == "C01"
+
+
+def test_pairwise_swaps_order_to_cancel_position_bias(monkeypatch):
+    import judge as judge_mod
+
+    def always_first(model, a, b, title="", ollama_url=""):
+        return a["id"]
+
+    monkeypatch.setattr(judge_mod, "compare_pair", always_first)
+    wins = judge_mod.rank_pairwise("m", [{"id": "A", "text": "a"}, {"id": "B", "text": "b"}])
+    assert wins == {"A": 1, "B": 1}

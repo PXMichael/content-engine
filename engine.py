@@ -466,6 +466,8 @@ def score_moments(
     judge_pool: int = 24,
     title: str = "",
     min_score: Optional[float] = None,
+    pairwise: bool = True,
+    pairwise_pool: int = 8,
 ) -> List[Dict[str, Any]]:
     """Score candidates and return the top N non-overlapping.
 
@@ -546,6 +548,19 @@ def score_moments(
                 floor = JUDGE_MIN_SCORE if min_score is None else float(min_score)
                 judged = [c for c in judged if c["judge"]["total"] >= floor]
                 judged.sort(key=lambda c: (c["judge"]["total"], c["total"]), reverse=True)
+                if pairwise and len(judged) > 1:
+                    finalists = judged[:max(pairwise_pool, count)]
+                    try:
+                        wins = judge_mod.rank_pairwise(judge_model, finalists, title=title)
+                        for c in finalists:
+                            c["pairwise_wins"] = wins.get(c["id"], 0)
+                        finalists.sort(
+                            key=lambda c: (c["pairwise_wins"], c["judge"]["total"], c["total"]),
+                            reverse=True,
+                        )
+                        judged = finalists + judged[len(finalists):]
+                    except Exception as e:  # noqa: BLE001 - keep the absolute order
+                        logger.warning("Pairwise ranking failed, keeping absolute order: %s", e)
                 picked = judged
         except Exception as e:  # noqa: BLE001 - never lose the keyword ranking
             logger.warning("Clip judge failed, keeping keyword rank: %s", e)
@@ -921,6 +936,8 @@ def run(
     judge_model: str = "",
     judge_pool: int = 24,
     min_score: Optional[float] = None,
+    pairwise: bool = True,
+    pairwise_pool: int = 8,
 ) -> Dict[str, Any]:
     """Full pipeline: fetch transcript, score moments, write copy.
 
@@ -936,7 +953,8 @@ def run(
     segments = transcript["segments"]
     clips = score_moments(segments, min_duration, max_duration, count, 60, target_duration,
                           judge_model=judge_model, judge_pool=judge_pool,
-                          title=transcript.get("title", ""), min_score=min_score)
+                          title=transcript.get("title", ""), min_score=min_score,
+                          pairwise=pairwise, pairwise_pool=pairwise_pool)
     copy: Dict[str, Any] = {}
     for c in clips:
         c["copy"] = write_copy(c["text"], platforms, url=published_url, title=transcript.get("title", ""))

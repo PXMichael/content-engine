@@ -88,6 +88,8 @@ def _handle_score_moments(args: dict, **kw) -> str:
             judge_model=str(args.get("judge_model") or ""),
             judge_pool=int(args.get("judge_pool", 24)),
             min_score=(float(args["min_score"]) if args.get("min_score") is not None else None),
+            pairwise=bool(args.get("pairwise", True)),
+            pairwise_pool=int(args.get("pairwise_pool", 8)),
         )
         return [
             {
@@ -164,6 +166,8 @@ def _handle_run(args: dict, **kw) -> str:
             judge_model=str(args.get("judge_model") or ""),
             judge_pool=int(args.get("judge_pool", 24)),
             min_score=(float(args["min_score"]) if args.get("min_score") is not None else None),
+            pairwise=bool(args.get("pairwise", True)),
+            pairwise_pool=int(args.get("pairwise_pool", 8)),
         )
     return _dispatch(run, "ce_run", "Failed to run the pipeline")
 
@@ -199,6 +203,8 @@ SCORE_MOMENTS_SCHEMA = {
             "judge_model": {"type": "string", "description": "Optional local Ollama model name (for example qwen3.5:4b-hermes) to re-rank the candidate pool with LLM judgment. Omit for keyword-only scoring."},
             "judge_pool": {"type": "integer", "description": "How many candidates to judge before taking the top count. Default 24."},
             "min_score": {"type": "number", "description": "Optional minimum score to keep a clip. With a judge model the scale is 25 and the default floor is 18, so weak picks are dropped instead of padding to count. Without a judge the scale is 21 and no floor applies."},
+            "pairwise": {"type": "boolean", "description": "Order the finalists with pairwise comparisons instead of relying on absolute scores alone. Default true when a judge model is set."},
+            "pairwise_pool": {"type": "integer", "description": "How many top candidates enter the pairwise round robin. Default 8."},
         },
         "required": [],
     },
@@ -252,6 +258,8 @@ RUN_SCHEMA = {
             "judge_model": {"type": "string", "description": "Optional local Ollama model name (for example qwen3.5:4b-hermes) to re-rank clips with LLM judgment. Omit for keyword-only scoring."},
             "judge_pool": {"type": "integer", "description": "How many candidates to judge before taking the top count. Default 24."},
             "min_score": {"type": "number", "description": "Optional minimum score to keep a clip. With a judge model the scale is 25 and the default floor is 18, so weak picks are dropped instead of padding to count. Without a judge the scale is 21 and no floor applies."},
+            "pairwise": {"type": "boolean", "description": "Order the finalists with pairwise comparisons instead of relying on absolute scores alone. Default true when a judge model is set."},
+            "pairwise_pool": {"type": "integer", "description": "How many top candidates enter the pairwise round robin. Default 8."},
         },
         "required": ["url"],
     },

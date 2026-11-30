@@ -145,3 +145,73 @@ def judge_candidates(model: str, cands: List[Dict[str, Any]], title: str = "",
     if missing:
         out.update(judge_batch(model, missing, title, ollama_url))
     return out
+
+
+PAIRWISE_PASSES = 2
+
+PAIR_RUBRIC = """You are choosing between two short clips from the same podcast interview.
+Judge hook, completeness, standalone value, and payoff.
+A clip that starts mid-thought is weaker unless the story is exceptional.
+Return the id of the stronger clip."""
+
+
+def _pair_schema(a_id: str, b_id: str) -> dict:
+    return {
+        "type": "object",
+        "properties": {
+            "winner": {"type": "string", "enum": [a_id, b_id]},
+            "reason": {"type": "string"},
+        },
+        "required": ["winner", "reason"],
+    }
+
+
+def compare_pair(model: str, a: Dict[str, Any], b: Dict[str, Any], title: str = "",
+                 ollama_url: str = "") -> str:
+    """Ask the model which of two clips is stronger. Returns the winning id."""
+    text_a = " ".join(str(a.get("text", "")).split())[:MAX_CHARS]
+    text_b = " ".join(str(b.get("text", "")).split())[:MAX_CHARS]
+    user = ((f"EPISODE: {title}\n\n" if title else "")
+            + f"CLIP A [{a['id']}]:\n{text_a}\n\nCLIP B [{b['id']}]:\n{text_b}")
+    body = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": PAIR_RUBRIC},
+            {"role": "user", "content": user},
+        ],
+        "stream": False,
+        "think": False,
+        "format": _pair_schema(a["id"], b["id"]),
+        "options": {"temperature": 0.1, "seed": 42, "num_ctx": 8192, "num_predict": 200},
+        "keep_alive": "10m",
+    }
+    r = _post("/api/chat", body, ollama_url=ollama_url)
+    content = (r.get("message") or {}).get("content") or ""
+    data = json.loads(content)
+    winner = str(data.get("winner", "")).strip()
+    if winner not in (a["id"], b["id"]):
+        raise ValueError(f"pairwise winner {winner!r} is not {a['id']} or {b['id']}")
+    return winner
+
+
+def rank_pairwise(model: str, cands: List[Dict[str, Any]], title: str = "",
+                  passes: int = PAIRWISE_PASSES, ollama_url: str = "") -> Dict[str, int]:
+    """Round-robin every pair, swapping order each pass, and count wins.
+
+    Swapping order controls position bias: a model that always picks the first
+    clip gives one win to each side instead of distorting the ranking.
+    Failed comparisons are skipped, so a partial outage degrades to the
+    absolute ranking instead of raising.
+    """
+    wins: Dict[str, int] = {c["id"]: 0 for c in cands}
+    for i, a in enumerate(cands):
+        for b in cands[i + 1:]:
+            for p in range(max(1, passes)):
+                first, second = (a, b) if p % 2 == 0 else (b, a)
+                try:
+                    winner = compare_pair(model, first, second, title, ollama_url)
+                except Exception:
+                    continue
+                if winner in wins:
+                    wins[winner] += 1
+    return wins
