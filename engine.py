@@ -9,6 +9,7 @@ YouTube hosts and every output path is confined to the plugin work dir.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -18,6 +19,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Tool discovery and safety boundaries
@@ -408,12 +411,21 @@ def score_moments(
     count: int = 6,
     stride: float = 60,
     target_duration: Optional[float] = None,
+    judge_model: str = "",
+    judge_pool: int = 24,
+    title: str = "",
 ) -> List[Dict[str, Any]]:
     """Score candidates and return the top N non-overlapping.
 
     Clip length varies with each moment's score inside [min_duration, max_duration]:
     a stronger moment gets more room, a weaker one stays tighter. Pass a number for
     target_duration to force one fixed length for every clip instead.
+
+    Pass judge_model (a local Ollama model name) to add an LLM judgment pass.
+    The deterministic scorer builds a pool of judge_pool candidates, the model
+    scores each one on hook, completeness, standalone value, payoff and clean
+    start, and the pool is re-ranked by judge total with the keyword total as
+    the tiebreaker. A judge failure falls back to the keyword ranking.
     """
     starts = _candidate_starts(segments, stride)
     mid = (min_duration + max_duration) / 2.0
@@ -450,16 +462,35 @@ def score_moments(
         c["total"] = c["scores"]["total"]
     scored.sort(key=lambda x: x["total"], reverse=True)
 
+    pool_size = max(count, judge_pool) if judge_model else count
     picked: List[Dict[str, Any]] = []
     for c in scored:
         if any(not (c["end"] <= p["start"] or c["start"] >= p["end"]) for p in picked):
             continue
         picked.append(c)
-        if len(picked) >= count:
+        if len(picked) >= pool_size:
             break
     for idx, c in enumerate(picked, 1):
         c["id"] = f"C{idx:02d}"
-    return picked
+
+    if judge_model and picked:
+        try:
+            try:
+                from . import judge as judge_mod
+            except ImportError:  # tests and file-path imports
+                import judge as judge_mod
+            verdicts = judge_mod.judge_candidates(judge_model, picked, title=title)
+            for c in picked:
+                c["judge"] = verdicts.get(c["id"])
+            judged = [c for c in picked if c.get("judge")]
+            rest = [c for c in picked if not c.get("judge")]
+            judged.sort(key=lambda c: (c["judge"]["total"], c["total"]), reverse=True)
+            if judged:
+                picked = judged + rest
+        except Exception as e:  # noqa: BLE001 - never lose the keyword ranking
+            logger.warning("Clip judge failed, keeping keyword rank: %s", e)
+
+    return picked[:count]
 
 
 # ---------------------------------------------------------------------------
@@ -825,6 +856,8 @@ def run(
     max_duration: float = 90,
     target_duration: Optional[float] = None,
     published_url: str = "",
+    judge_model: str = "",
+    judge_pool: int = 24,
 ) -> Dict[str, Any]:
     """Full pipeline: fetch transcript, score moments, write copy.
 
@@ -838,7 +871,9 @@ def run(
     t0 = time.time()
     transcript = fetch_transcript(url, out_dir=out_dir)
     segments = transcript["segments"]
-    clips = score_moments(segments, min_duration, max_duration, count, 60, target_duration)
+    clips = score_moments(segments, min_duration, max_duration, count, 60, target_duration,
+                          judge_model=judge_model, judge_pool=judge_pool,
+                          title=transcript.get("title", ""))
     copy: Dict[str, Any] = {}
     for c in clips:
         c["copy"] = write_copy(c["text"], platforms, url=published_url, title=transcript.get("title", ""))

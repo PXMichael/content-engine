@@ -85,6 +85,8 @@ def _handle_score_moments(args: dict, **kw) -> str:
             target_duration=(float(args["target_duration"]) if args.get("target_duration") else None),
             count=int(args.get("count", 6)),
             stride=float(args.get("stride", 60)),
+            judge_model=str(args.get("judge_model") or ""),
+            judge_pool=int(args.get("judge_pool", 24)),
         )
         return [
             {
@@ -158,6 +160,8 @@ def _handle_run(args: dict, **kw) -> str:
             max_duration=float(args.get("max_duration", 90)),
             target_duration=(float(args["target_duration"]) if args.get("target_duration") else None),
             published_url=args.get("published_url") or "",
+            judge_model=str(args.get("judge_model") or ""),
+            judge_pool=int(args.get("judge_pool", 24)),
         )
     return _dispatch(run, "ce_run", "Failed to run the pipeline")
 
@@ -190,6 +194,8 @@ SCORE_MOMENTS_SCHEMA = {
             "target_duration": {"type": "number", "description": "Force one fixed clip length. Omit to vary length with each moment's score inside [min,max]."},
             "count": {"type": "integer", "description": "How many clips to return. Default 6."},
             "stride": {"type": "number", "description": "Candidate spacing in seconds. Default 60."},
+            "judge_model": {"type": "string", "description": "Optional local Ollama model name (for example qwen3.5:4b-hermes) to re-rank the candidate pool with LLM judgment. Omit for keyword-only scoring."},
+            "judge_pool": {"type": "integer", "description": "How many candidates to judge before taking the top count. Default 24."},
         },
         "required": [],
     },
@@ -240,6 +246,8 @@ RUN_SCHEMA = {
             "max_duration": {"type": "number", "description": "Maximum clip length in seconds. Default 90."},
             "target_duration": {"type": "number", "description": "Force one fixed clip length. Omit to vary length with each moment's score inside [min,max]."},
             "published_url": {"type": "string", "description": "The PUBLISHED clip URL, only if the clip is already live. Omit for a pre-publish draft; the copy then leaves the link out instead of linking the source video."},
+            "judge_model": {"type": "string", "description": "Optional local Ollama model name (for example qwen3.5:4b-hermes) to re-rank clips with LLM judgment. Omit for keyword-only scoring."},
+            "judge_pool": {"type": "integer", "description": "How many candidates to judge before taking the top count. Default 24."},
         },
         "required": ["url"],
     },

@@ -217,3 +217,60 @@ def test_run_copy_links_a_published_clip_url(monkeypatch):
     out = _fake_run(monkeypatch, eng, published_url="https://youtu.be/published123")
     assert "published123" in out["copy"]["C01"]["x"]
     assert "published123" in out["copy"]["C01"]["facebook"]
+
+
+def _segments_for_judge():
+    return [{"start": float(i), "duration": 5.0,
+             "text": f"Segment {i} covers 1947 and John Smith in detail."}
+            for i in range(0, 600, 5)]
+
+
+def test_score_moments_judge_reranks_the_pool(monkeypatch):
+    eng = _load_engine()
+    import judge as judge_mod
+    seen = []
+
+    def fake_judge(model, cands, title="", **kw):
+        seen.extend(c["id"] for c in cands)
+        return {c["id"]: {"hook": 1, "completeness": 1, "standalone": 1, "payoff": 1,
+                          "starts_clean": 1, "total": i + 1, "reason": ""}
+                for i, c in enumerate(cands)}
+
+    monkeypatch.setattr(judge_mod, "judge_candidates", fake_judge)
+    clips = eng.score_moments(_segments_for_judge(), 45, 60, count=3,
+                              judge_model="fake", judge_pool=8)
+    assert len(clips) == 3
+    assert len(seen) >= 8
+    assert clips[0]["id"] == seen[-1]
+    assert clips[0]["judge"]["total"] == len(seen)
+
+
+def test_score_moments_judge_failure_keeps_keyword_rank(monkeypatch):
+    eng = _load_engine()
+    import judge as judge_mod
+    baseline = eng.score_moments(_segments_for_judge(), 45, 60, count=3)
+
+    def boom(*a, **k):
+        raise RuntimeError("judge down")
+
+    monkeypatch.setattr(judge_mod, "judge_candidates", boom)
+    clips = eng.score_moments(_segments_for_judge(), 45, 60, count=3,
+                              judge_model="fake", judge_pool=8)
+    assert [c["id"] for c in clips] == [c["id"] for c in baseline]
+    assert all("judge" not in c for c in clips)
+
+
+def test_judge_batch_clamps_out_of_range_scores(monkeypatch):
+    import judge as judge_mod
+
+    def fake_post(path, payload, timeout=600, ollama_url=""):
+        return {"message": {"content": json.dumps({"scores": [{
+            "id": "C01", "hook": 9, "completeness": 0, "standalone": 3,
+            "payoff": 4, "starts_clean": 5, "reason": "test"}]})}}
+
+    monkeypatch.setattr(judge_mod, "_post", fake_post)
+    out = judge_mod.judge_batch("m", [{"id": "C01", "text": "t", "duration": 60,
+                                       "start": 0, "end": 60}])
+    assert out["C01"]["hook"] == 5
+    assert out["C01"]["completeness"] == 1
+    assert out["C01"]["total"] == 18
