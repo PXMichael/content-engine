@@ -447,7 +447,7 @@ def test_expand_start_respects_a_real_pause():
     assert expanded == 0.0
 
 
-def test_expand_start_caps_at_three_segments():
+def test_expand_start_prefers_sentence_boundary():
     eng = _load_engine()
     segs = [
         {"start": 0.0, "duration": 2.0, "text": "was one"},
@@ -456,9 +456,29 @@ def test_expand_start_caps_at_three_segments():
         {"start": 6.0, "duration": 2.0, "text": "was four"},
         {"start": 8.0, "duration": 2.0, "text": "was five"},
     ]
+    # index 0 opens the transcript, so it is a sentence boundary; it sits
+    # within EXPAND_MAX_SECONDS, so the window walks all the way back.
     i, expanded = eng._expand_candidate_start(segs, 4)
-    assert i == 1
-    assert expanded == 6.0
+    assert i == 0
+    assert expanded == 8.0
+
+
+def test_expand_start_caps_when_boundary_too_far():
+    eng = _load_engine()
+    segs = [
+        {"start": 0.0, "duration": 4.0, "text": "was one"},
+        {"start": 4.0, "duration": 4.0, "text": "was two"},
+        {"start": 8.0, "duration": 4.0, "text": "was three"},
+        {"start": 12.0, "duration": 4.0, "text": "was four"},
+        {"start": 16.0, "duration": 4.0, "text": "was five"},
+        {"start": 20.0, "duration": 4.0, "text": "was six"},
+        {"start": 24.0, "duration": 4.0, "text": "was seven"},
+    ]
+    # start at idx 6 (t=24): the only boundary is idx 0, 24s away, beyond
+    # EXPAND_MAX_SECONDS=20, so the legacy three-segment cap applies.
+    i, expanded = eng._expand_candidate_start(segs, 6)
+    assert i == 3
+    assert expanded == 12.0
 
 
 def test_score_moments_uses_expansion(monkeypatch):

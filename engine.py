@@ -441,7 +441,7 @@ def _starts_clean(segments: List[Dict[str, Any]], i: int) -> tuple[bool, List[st
     return True, []
 
 
-EXPAND_MAX_SECONDS = 12.0
+EXPAND_MAX_SECONDS = 20.0
 EXPAND_MAX_SEGMENTS = 3
 EXPAND_MAX_GAP = 2.5
 
@@ -449,13 +449,30 @@ EXPAND_MAX_GAP = 2.5
 def _expand_candidate_start(segments: List[Dict[str, Any]], i: int) -> tuple[int, float]:
     """Walk a mid-thought window start backwards onto the lead-in.
 
-    Stops as soon as the new start reads clean, after three segments, after 12
-    seconds, or when the gap between segments shows a real pause. The caller
-    re-fits the window end so the clip keeps its target length.
+    Prefers the nearest sentence opening (punctuation- or speaker-turn-
+    anchored); falls back to the legacy heuristic walk when no boundary is
+    close. Stops after EXPAND_MAX_SECONDS or at a real pause.
     """
+    original = segments[i]["start"]
+    bounds = _sentence_boundaries(segments)
+    cand = None
+    for b in bounds:
+        if b <= i:
+            cand = b
+        else:
+            break
+    if cand is not None and cand != i and original - segments[cand]["start"] <= EXPAND_MAX_SECONDS:
+        gap_ok = True
+        for k in range(cand + 1, i + 1):
+            prev = segments[k - 1]
+            gap = segments[k]["start"] - (prev["start"] + prev["duration"])
+            if gap > EXPAND_MAX_GAP:
+                gap_ok = False
+                break
+        if gap_ok:
+            return cand, round(original - segments[cand]["start"], 2)
     if _starts_clean(segments, i)[0]:
         return i, 0.0
-    original = segments[i]["start"]
     steps = 0
     while i > 0 and steps < EXPAND_MAX_SEGMENTS:
         prev = segments[i - 1]
@@ -863,6 +880,137 @@ def _detect_lead_tail_silence(ffmpeg: str, src: str, start: float, dur: float,
     return max(lead, 0.0), max(tail, 0.0)
 
 
+_SENTENCE_END_CHARS = (".", "?", "!", "\u2026")
+_SPEAKER_TURN_RE = re.compile(r"^>>\s*")
+_TAG_ONLY_RE = re.compile(r"^\[[^\]]*\]$")
+_WORD_TERMINAL_RE = re.compile(r"[.?!\u2026]['\")\]]*$")
+
+
+def _sentence_boundaries(segments: List[Dict[str, Any]]) -> List[int]:
+    """Indices of segments that open a new sentence (segment-level view).
+
+    A segment opens a sentence when it starts a speaker turn (">>"), or when
+    the previous segment ends in terminal punctuation and this one starts
+    with a capital or digit. Used for candidate expansion; the final cut
+    windows use the word-level snap below.
+    """
+    bounds = [0]
+    for i in range(1, len(segments)):
+        prev_text = str(segments[i - 1].get("text", "")).strip()
+        cur_text = str(segments[i].get("text", "")).strip()
+        if not cur_text:
+            continue
+        if _SPEAKER_TURN_RE.match(cur_text):
+            bounds.append(i)
+            continue
+        if prev_text.endswith(_SENTENCE_END_CHARS):
+            m = re.search(r"[A-Za-z0-9]", cur_text)
+            if m and (m.group(0).isdigit() or m.group(0).isupper()):
+                bounds.append(i)
+    return bounds
+
+
+def _sentence_points(segments: List[Dict[str, Any]]):
+    """Word-level sentence open/close points: (starts, ends, words).
+
+    Auto-captions merge and split sentences arbitrarily, so boundaries are
+    derived from the words themselves: a sentence opens at the first spoken
+    word after terminal punctuation or after a ">>" speaker turn, and closes
+    at the word carrying terminal punctuation. Word times are interpolated
+    proportionally inside each caption segment. Bracket tags ("[music]")
+    are ignored.
+    """
+    words: List[tuple] = []
+    n_seg = len(segments)
+    for si, seg in enumerate(segments):
+        text = re.sub(r"\[[^\]]*\]", " ", str(seg.get("text", "")).strip())
+        toks = text.split()
+        n = len(toks)
+        if not n:
+            continue
+        s = float(seg["start"])
+        d = float(seg["duration"])
+        if si + 1 < n_seg:
+            nxt = float(segments[si + 1]["start"])
+            if nxt > s:
+                # caption durations overlap the next segment; keep word times
+                # inside this segment's own slot so they stay in order
+                d = min(d, nxt - s)
+        for k, w in enumerate(toks):
+            words.append((s + d * (k + 0.5) / n, w))
+    words.sort(key=lambda x: x[0])
+    starts: List[tuple] = []
+    ends: List[tuple] = []
+    prev_terminal = True
+    pending_turn = False
+    for wt, w in words:
+        if w == ">>":
+            pending_turn = True
+            continue
+        if _TAG_ONLY_RE.match(w):
+            continue
+        if pending_turn or prev_terminal:
+            starts.append((wt, w))
+        pending_turn = False
+        prev_terminal = bool(_WORD_TERMINAL_RE.search(w))
+        if prev_terminal:
+            ends.append((wt, w))
+    if words:
+        lw = words[-1]
+        if not ends or ends[-1][0] != lw[0]:
+            ends.append(lw)
+    starts.sort(key=lambda x: x[0])
+    ends.sort(key=lambda x: x[0])
+    return starts, ends, words
+
+
+def snap_to_sentences(segments: List[Dict[str, Any]], start: float, end: float,
+                      max_back: float = 25.0, max_forward: float = 20.0,
+                      max_duration: float = 95.0) -> tuple[float, float]:
+    """Expand a clip window onto sentence boundaries (word-level).
+
+    Moves the start back to the nearest sentence opening (within max_back
+    seconds) and the end forward to the nearest sentence close (within
+    max_forward), with a small room-tone pad, so a clip never opens or
+    closes mid-sentence. Keeps the total within max_duration when a fitting
+    opening exists. Returns the original values when nothing is found.
+    """
+    if not segments:
+        return start, end
+    starts, ends, _words = _sentence_points(segments)
+    if not starts or not ends:
+        return start, end
+    new_start = start
+    pick = None
+    for st, _w in reversed(starts):
+        if st <= start + 0.5:
+            pick = st
+            break
+    if pick is not None:
+        if pick > start:
+            new_start = pick
+        elif start - pick <= max_back:
+            new_start = pick
+    new_end = end
+    for et, _w in ends:
+        if et >= end - 0.5:
+            if et - end <= max_forward:
+                new_end = et
+            break
+    if new_end <= new_start:
+        return start, end
+    if new_end - new_start > max_duration:
+        latest = None
+        for st, _w in starts:
+            if new_start <= st <= new_end and new_end - st <= max_duration:
+                latest = st
+        if latest is not None:
+            new_start = latest
+    new_start = round(max(0.0, new_start - 0.15), 3)
+    new_end = round(new_end + 0.2, 3)
+    return new_start, new_end
+
+
 def _trim_silence(ffmpeg: str, src: str, start: float, end: float,
                   max_trim: float = 5.0, min_keep: float = 15.0):
     """Tighten a clip's head/tail onto speech; never over-trim."""
@@ -975,14 +1123,51 @@ def _face_model_path() -> Optional[str]:
         return None
 
 
-def _face_crop_track(video_path: str, start: float, end: float,
-                     min_samples: int = 9) -> tuple[Optional[str], str]:
-    """Track the largest face across the clip and return a crop x expression.
+def _on_bias_side(cx: float, width: float, bias: str) -> bool:
+    """True when a face center sits on the side a layout bias targets.
 
-    Samples roughly every 0.75s (at least min_samples), smooths the centers,
-    and emits a piecewise ffmpeg expression so the 9:16 crop follows the
-    speaker across camera cuts. Returns (None, reason) when no detector or no
-    face is available, so the caller falls back to a center crop.
+    "left"/"right" use a 10% tolerance band around the frame halves so a
+    guest whose solo close-up sits near center is still accepted; "center"
+    accepts the middle third. Unknown biases accept everything.
+    """
+    if bias == "left":
+        return cx < 0.55 * width
+    if bias == "right":
+        return cx > 0.45 * width
+    if bias == "center":
+        return 0.33 * width <= cx <= 0.67 * width
+    return True
+
+
+def _pick_face_by_bias(faces: List[tuple], width: int, bias: str) -> Optional[tuple]:
+    """Pick a face from (cx, width, area) tuples: right, left, center or largest."""
+    if not faces:
+        return None
+    b = (bias or "largest").strip().lower()
+    if b == "right":
+        return max(faces, key=lambda f: f[0])
+    if b == "left":
+        return min(faces, key=lambda f: f[0])
+    if b == "center":
+        return min(faces, key=lambda f: abs(f[0] - width / 2.0))
+    return max(faces, key=lambda f: f[2])
+
+
+def _face_crop_track(video_path: str, start: float, end: float,
+                     min_samples: int = 9, face_bias: str = "largest"
+                     ) -> tuple[Optional[str], str]:
+    """Track the speaker's face and return a smooth crop x expression.
+
+    Samples every ~0.5s and keeps continuity on ONE face: each pick is the
+    face nearest the previous one, with a dead zone so small head movements
+    do not move the crop at all. The largest (or biased) face is only used
+    to acquire the target at the start, to re-acquire after a sustained
+    absence, or on a clear cut to a close-up. Positions are median-filtered,
+    eased, and velocity-clamped, and the returned expression interpolates
+    LINEARLY between samples, so the crop glides instead of stepping.
+
+    face_bias ("largest"|"right"|"left"|"center") seeds and re-acquires for
+    two-shot layouts. Returns (None, reason) when no detector or no face.
     """
     try:
         import cv2
@@ -1007,17 +1192,13 @@ def _face_crop_track(video_path: str, start: float, end: float,
             model = _face_model_path()
             if model:
                 try:
-                    detector = cv2.FaceDetectorYN_create(
-                        model, "", (width, height), 0.6, 0.3, 5000
-                    )
+                    detector = cv2.FaceDetectorYN_create(model, "", (width, height), 0.6, 0.3, 5000)
                     mode = "yunet"
                 except Exception:  # noqa: BLE001
                     detector = None
         if detector is None and hasattr(cv2, "CascadeClassifier"):
             try:
-                cascade = cv2.CascadeClassifier(
-                    cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-                )
+                cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
                 if cascade.empty():
                     cascade = None
                 else:
@@ -1028,11 +1209,16 @@ def _face_crop_track(video_path: str, start: float, end: float,
             return None, f"no face detector in cv2 {cv2.__version__}"
 
         duration = max(0.1, end - start)
-        interval = min(0.75, duration / max(1, min_samples))
+        interval = min(0.5, duration / max(1, min_samples))
         step = max(1, int(round(fps * interval)))
         cap.set(cv2.CAP_PROP_POS_MSEC, start * 1000.0)
         times: List[float] = []
-        centers: List[Optional[float]] = []
+        picks: List[Optional[float]] = []
+        last_x: Optional[float] = None
+        last_w = 0.0
+        absent = 0
+        max_jump = 0.30 * width                 # continuity window
+        dead_zone = max(24.0, crop_w * 0.06)    # ignore small head drift
         idx = 0
         while True:
             ok, frame = cap.read()
@@ -1042,47 +1228,101 @@ def _face_crop_track(video_path: str, start: float, end: float,
             if t_abs > end:
                 break
             if idx % step == 0:
-                center = None
+                faces: List[tuple] = []  # (cx, w, area)
                 if detector is not None:
-                    _rv, faces = detector.detect(frame)
-                    if faces is not None and len(faces) > 0:
-                        best = max(faces, key=lambda f: float(f[2]) * float(f[3]))
-                        if float(best[-1]) >= 0.6:
-                            center = float(best[0]) + float(best[2]) / 2
+                    _rv, found = detector.detect(frame)
+                    for f in (found if found is not None else []):
+                        cy = float(f[1]) + float(f[3]) / 2
+                        if (float(f[-1]) >= 0.6 and float(f[2]) >= 80
+                                and 0.12 * height <= cy <= 0.92 * height):
+                            faces.append((float(f[0]) + float(f[2]) / 2, float(f[2]),
+                                          float(f[2]) * float(f[3])))
                 else:
                     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
                     gray = cv2.equalizeHist(gray)
-                    faces = cascade.detectMultiScale(
-                        gray, scaleFactor=1.1, minNeighbors=5, minSize=(60, 60)
-                    )
-                    if len(faces) > 0:
-                        x, y, w, h = max(faces, key=lambda r: int(r[2]) * int(r[3]))
-                        center = float(x) + float(w) / 2
+                    found = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(80, 80))
+                    for (x, y, fw, fh) in (found if len(found) else []):
+                        cy = y + fh / 2
+                        if fw >= 80 and 0.12 * height <= cy <= 0.92 * height:
+                            faces.append((float(x) + float(fw) / 2, float(fw), float(fw) * float(fh)))
+                chosen = None
+                if faces:
+                    if last_x is None:
+                        chosen = _pick_face_by_bias(faces, width, face_bias)
+                    else:
+                        near = [f for f in faces if abs(f[0] - last_x) <= max_jump]
+                        if face_bias != "largest":
+                            # biased layouts (guest on a known side, e.g.
+                            # split screens): only follow faces on the guest's
+                            # side. The other person is picked up solely via
+                            # the sustained-absence re-acquire below, so
+                            # detector flicker on the guest's feed cannot pull
+                            # the crop across to the host.
+                            near = [f for f in near if _on_bias_side(f[0], width, face_bias)]
+                        if near:
+                            chosen = min(near, key=lambda f: abs(f[0] - last_x))
+                        else:
+                            thr = 10 if face_bias != "largest" else 3
+                            if absent >= thr or max(f[1] for f in faces) >= 1.5 * max(last_w, 1.0):
+                                chosen = _pick_face_by_bias(faces, width, face_bias)
+                if chosen is not None:
+                    last_x, last_w, absent = chosen[0], chosen[1], 0
+                else:
+                    absent += 1
                 times.append(round(t_abs - start, 2))
-                centers.append(center)
+                picks.append(chosen[0] if chosen is not None else None)
             idx += 1
-        if not times or all(c is None for c in centers):
+        if not times or all(p is None for p in picks):
             return None, "no faces found"
-        first = next(c for c in centers if c is not None)
+
+        # hold through gaps, then median filter (5 samples ~ 2.5s)
         filled: List[float] = []
-        last = first
-        for c in centers:
-            last = c if c is not None else last
+        last = next(p for p in picks if p is not None)
+        for p in picks:
+            if p is not None:
+                last = p
             filled.append(last)
-        smoothed = []
+        med: List[float] = []
         for i in range(len(filled)):
-            window = filled[max(0, i - 1):i + 2]
-            smoothed.append(sorted(window)[len(window) // 2])
+            w = filled[max(0, i - 2):i + 3]
+            med.append(sorted(w)[len(w) // 2])
+        # dead zone + ease: hold until the target clearly drifts, then ease
+        eased: List[float] = [med[0]]
+        held = med[0]
+        alpha = 0.30
+        for v in med[1:]:
+            if abs(v - held) > dead_zone:
+                held = held + alpha * (v - held)
+            eased.append(held)
+        # velocity clamp so even a genuine switch is a slow pan
+        max_speed = 140.0
+        clamped: List[float] = [eased[0]]
+        for i in range(1, len(eased)):
+            dt = max(0.01, times[i] - times[i - 1])
+            limit = max_speed * dt
+            delta = eased[i] - clamped[-1]
+            clamped.append(clamped[-1] + max(-limit, min(limit, delta)))
+
         max_x = int(round(width - crop_w))
-        xs = [max(0, min(max_x, int(round(c - crop_w / 2)))) for c in smoothed]
+        xs = [max(0, min(max_x, int(round(c - crop_w / 2)))) for c in clamped]
         if len(xs) == 1:
-            return str(xs[0]), f"{mode} face in {len(times)} samples"
-        parts = []
+            return str(xs[0]), f"{mode} face ({face_bias}) static at {xs[0]}"
+        # piecewise-linear as a sum of ramp terms: shallow expression depth so
+        # ffmpeg's expression parser never hits its nesting limit, even for
+        # long clips at 0.5s sampling
+        terms = []
+        prev_slope = 0.0
         for i in range(len(times) - 1):
-            parts.append(f"if(lt(t,{times[i + 1]:.2f}),{xs[i]},")
-        expr = "".join(parts) + str(xs[-1]) + ")" * len(parts)
-        spread = int(max(smoothed) - min(smoothed))
-        return expr, f"{mode} face in {len(times)} samples, {spread}px travel"
+            span = max(0.01, times[i + 1] - times[i])
+            slope = (xs[i + 1] - xs[i]) / span
+            c = slope - prev_slope
+            if abs(c) >= 0.0001:
+                sign = "+" if c >= 0 else "-"
+                terms.append(f"{sign}{abs(c):.4f}*max(0,t-{times[i]:.2f})")
+            prev_slope = slope
+        expr = f"{xs[0]}" + "".join(terms)
+        travel = int(max(clamped) - min(clamped))
+        return expr, f"{mode} face glide ({face_bias}) in {len(times)} samples, {travel}px travel"
     finally:
         cap.release()
 
@@ -1178,6 +1418,7 @@ def cut_clips(
     max_size_mb: float = DEFAULT_MAX_MB,
     face_crop: bool = True,
     face_samples: int = 9,
+    face_bias: str = "largest",
     verify: bool = True,
 ) -> List[Dict[str, Any]]:
     """Cut clips from a source video with ffmpeg: word-chunked subtitles,
@@ -1196,6 +1437,17 @@ def cut_clips(
         start = float(c["start"])
         end = float(c["end"])
         raw_start, raw_end = start, end
+        snap_expanded = 0.0
+        if segments and _truthy(c.get("snap_sentences", True)):
+            s2, e2 = snap_to_sentences(
+                segments, start, end,
+                float(c.get("snap_max_back", 25.0)),
+                float(c.get("snap_max_forward", 20.0)),
+            )
+            if e2 > s2:
+                snap_expanded = round((start - s2) + (e2 - end), 2)
+                start, end = s2, e2
+        snapped_start, snapped_end = start, end
         if trim_silence:
             start, end = _trim_silence(ffmpeg, video_path, start, end)
         dur = end - start
@@ -1208,7 +1460,9 @@ def cut_clips(
         crop_expr = None
         crop_note = "center"
         if orient == "v" and face_crop:
-            crop_expr, crop_note = _face_crop_track(video_path, start, end, face_samples)
+            crop_expr, crop_note = _face_crop_track(
+                video_path, start, end, face_samples, str(c.get("face_bias", face_bias))
+            )
         if orient == "v":
             if crop_expr is None:
                 crop_filter = "crop=ih*9/16:ih,scale=1080:1920"
@@ -1255,7 +1509,8 @@ def cut_clips(
             "start": start,
             "end": end,
             "duration": round(dur, 2),
-            "silence_trimmed": round((start - raw_start) + (raw_end - end), 2) if trim_silence else 0.0,
+            "silence_trimmed": round((start - snapped_start) + (snapped_end - end), 2) if trim_silence else 0.0,
+            "snap_expanded": snap_expanded,
             "subs": n if do_subs else 0,
             "size_mb": round(size / (1024 * 1024), 2) if size else None,
             "crop_x": None if crop_expr is None else ("tracked" if len(crop_expr) > 40 else crop_expr),
