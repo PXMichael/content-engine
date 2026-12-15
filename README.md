@@ -64,6 +64,8 @@ Work files live in `~/.content-engine` by default. Set `CE_HOME` to move it.
 
 Send a colleague the file `dist/content-engine.mcpb`, or rebuild it with `python scripts/build_mcpb.py`.
 
+Step-by-step setup guide with screenshots, made to forward to a colleague: `docs/content-engine-setup.pdf` (same content as `docs/content-engine-setup.html`).
+
 1. Double-click the `.mcpb` file, or drag it into the Claude Desktop window.
 2. Click **Install** in the extension dialog, then confirm.
 3. Claude Desktop asks for one setting: **Python command**. Leave it as `python` on Windows, `python3` on a Mac. Click **Save**.
