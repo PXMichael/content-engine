@@ -123,7 +123,7 @@ def test_mcp_handshake_and_tools_list(tmp_path):
     assert init.get("instructions")
     names = {t["name"] for t in replies[1]["result"]["tools"]}
     assert names == {"ce_fetch_transcript", "ce_score_moments", "ce_write_copy",
-                     "ce_cut_clips", "ce_run"}
+                     "ce_download_video", "ce_cut_clips", "ce_run"}
     for t in replies[1]["result"]["tools"]:
         assert t["inputSchema"]["type"] == "object"
 
@@ -183,6 +183,42 @@ def test_claude_plugin_manifests():
     mcp = json.loads((ROOT / ".mcp.json").read_text(encoding="utf-8"))
     args = mcp["mcpServers"]["content-engine"]["args"]
     assert any(a.endswith("ce_mcp.py") for a in args)
+
+
+def test_cli_download_out_folder_and_default(monkeypatch, tmp_path):
+    monkeypatch.setenv("CE_HOME", str(tmp_path / "home"))
+    sys.path.insert(0, str(ROOT))
+    import ce_cli
+    eng = ce_cli.engine
+    monkeypatch.setattr(eng, "_ytdlp", lambda: "yt-dlp")
+
+    class Done:
+        returncode = 0
+        stderr = ""
+
+    def fake_run(cmd, **kw):
+        Path(cmd[cmd.index("-o") + 1].replace("%%", "%")).write_bytes(b"0" * 64)
+        return Done()
+
+    monkeypatch.setattr(eng.subprocess, "run", fake_run)
+    parser = ce_cli.build_parser()
+    code, res = ce_cli.cmd_download(parser.parse_args(
+        ["download", "https://youtu.be/dQw4w9WgXcQ", "--out", str(tmp_path / "mine")]))
+    assert code == 0
+    assert res["path"] == str((tmp_path / "mine" / "dQw4w9WgXcQ.mp4").resolve())
+    code, res = ce_cli.cmd_download(parser.parse_args(
+        ["download", "https://youtu.be/dQw4w9WgXcQ"]))
+    assert code == 0 and Path(res["path"]).parent.name == "downloads"
+
+
+def test_mcpb_bundle_ships_every_documented_file():
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import build_mcpb
+    files = set(build_mcpb.FILES)
+    # judge.py backs the judge_model option; ce_cli.py backs the SKILL.md CLI table.
+    assert {"engine.py", "tools.py", "ce_mcp.py", "judge.py", "ce_cli.py"} <= files
+    for name in files:
+        assert (ROOT / name).exists(), name
 
 
 def test_mcpb_manifest_matches_version():

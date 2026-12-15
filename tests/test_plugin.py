@@ -6,6 +6,8 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
+
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN_DIR))
 
@@ -26,7 +28,7 @@ def _load_engine():
     return mod
 
 
-def test_registers_5_tools():
+def test_registers_6_tools():
     mod = _load_tools()
     registered = []
 
@@ -40,9 +42,101 @@ def test_registers_5_tools():
         "ce_fetch_transcript",
         "ce_score_moments",
         "ce_write_copy",
+        "ce_download_video",
         "ce_cut_clips",
         "ce_run",
     }
+
+
+def test_plugin_yaml_lists_every_registered_tool():
+    mod = _load_tools()
+    names = {schema["name"] for schema, _ in mod.TOOLS}
+    listed = set()
+    lines = (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8").splitlines()
+    inside = False
+    for line in lines:
+        if line.startswith("provides_tools:"):
+            inside = True
+            continue
+        if inside and line.startswith("  - "):
+            listed.add(line[4:].strip())
+        elif inside:
+            break
+    assert listed == names
+
+
+def test_download_video_rejects_bad_input_before_yt_dlp(monkeypatch, tmp_path):
+    eng = _load_engine()
+    monkeypatch.setenv("CE_HOME", str(tmp_path))
+
+    def no_ytdlp():
+        raise AssertionError("yt-dlp must not run for bad input")
+
+    monkeypatch.setattr(eng, "_ytdlp", no_ytdlp)
+    for bad in (
+        "https://evil.example/watch?v=dQw4w9WgXcQ",
+        "http://youtu.be/dQw4w9WgXcQ",
+        "-o/tmp/x",
+        "https://www.youtube.com/watch?x=1",
+    ):
+        with pytest.raises(ValueError):
+            eng.download_video(bad)
+    with pytest.raises(ValueError):
+        eng.download_video("https://youtu.be/dQw4w9WgXcQ", out_dir="../../escape")
+    with pytest.raises(ValueError):
+        eng.download_video("https://youtu.be/dQw4w9WgXcQ", max_height=99999)
+
+
+def test_download_video_command_and_cache(monkeypatch, tmp_path):
+    eng = _load_engine()
+    home = tmp_path / "pct%home"  # a % in the path must reach yt-dlp as %%
+    monkeypatch.setenv("CE_HOME", str(home))
+    monkeypatch.setattr(eng, "_ytdlp", lambda: "yt-dlp")
+    calls = []
+
+    class Done:
+        returncode = 0
+        stderr = ""
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        out = cmd[cmd.index("-o") + 1]
+        assert "%%" in out
+        Path(out.replace("%%", "%")).write_bytes(b"0" * 2048)
+        return Done()
+
+    monkeypatch.setattr(eng.subprocess, "run", fake_run)
+    first = eng.download_video(
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123", max_height=720)
+    assert first["cached"] is False
+    assert first["video_id"] == "dQw4w9WgXcQ"
+    path = Path(first["path"])
+    assert path.name == "dQw4w9WgXcQ.mp4"
+    assert path.parent == eng._plugin_work_dir() / "downloads"
+    cmd = calls[0]
+    assert cmd[-2] == "--" and cmd[-1].startswith("https://www.youtube.com/")
+    assert "--no-playlist" in cmd
+    assert "height<=720" in cmd[cmd.index("-f") + 1]
+
+    again = eng.download_video("https://youtu.be/dQw4w9WgXcQ")
+    assert again["cached"] is True and again["path"] == first["path"]
+    assert len(calls) == 1
+
+
+def test_download_handler_reports_errors_as_json():
+    mod = _load_tools()
+    missing = json.loads(mod._handle_download_video({}))
+    assert "error" in missing
+    bad = json.loads(mod._handle_download_video(
+        {"url": "https://youtu.be/dQw4w9WgXcQ", "max_height": "tall"}))
+    assert "error" in bad
+
+
+def test_score_description_matches_default_lengths():
+    mod = _load_tools()
+    schema = next(s for s, _ in mod.TOOLS if s["name"] == "ce_score_moments")
+    assert "50 to 90" in schema["description"]
+    assert "45" not in schema["description"]
 
 
 def test_engine_constants():

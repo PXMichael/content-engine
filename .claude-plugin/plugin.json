@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
   "name": "content-engine",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "One long video in, a week of content out. Paste a YouTube URL, get scored 50 to 90 second clips with vertical face crop, burned-in subtitles, and per-platform social copy.",
   "author": {
     "name": "Michael Moriarty",

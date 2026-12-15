@@ -2,9 +2,9 @@
 """Content Engine MCP server over stdio (stdlib only).
 
 Speaks newline-delimited JSON-RPC 2.0 on stdin and stdout, the MCP stdio
-transport. Reuses the same five handlers the Hermes plugin registers, so the
+transport. Reuses the same six handlers the Hermes plugin registers, so the
 tool names and arguments are identical: ce_run, ce_fetch_transcript,
-ce_score_moments, ce_write_copy, ce_cut_clips.
+ce_score_moments, ce_write_copy, ce_download_video, ce_cut_clips.
 
 Run: python ce_mcp.py
 """
@@ -54,8 +54,10 @@ PROMPT_NAME = "content-engine-workflow"
 INSTRUCTIONS = (
     "Content Engine turns one long YouTube video into scored 50 to 90 second clips "
     "and per-platform social copy. Workflow: run ce_run on the URL, pick the clips "
-    "with the user, then cut them with ce_cut_clips (clips need label, orientation "
-    "'v' or 'h', start, end; pass segments so subtitles burn in). Copy is written LAST: "
+    "with the user, download the source once with ce_download_video, then cut them "
+    "with ce_cut_clips, passing the returned path as video_path (clips need label, "
+    "orientation 'v' or 'h', start, end; pass segments so subtitles burn in). "
+    "Copy is written LAST: "
     "call ce_write_copy with the PUBLISHED clip URL after the clip is live. Never "
     "invent a URL and never use the source video URL as the clip link. Clip preview "
     "text is capped at 600 characters, so read transcript.json for the full passage "

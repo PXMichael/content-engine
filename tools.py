@@ -1,6 +1,6 @@
 """Content Engine tools for Hermes Agent.
 
-Five tools that turn a long YouTube video into scored clips and per-platform
+Six tools that turn a long YouTube video into scored clips and per-platform
 social copy. The heavy lifting lives in engine.py; this module holds the
 schemas and the JSON envelope.
 """
@@ -125,6 +125,20 @@ def _handle_write_copy(args: dict, **kw) -> str:
     return _dispatch(run, "ce_write_copy", "Failed to write copy")
 
 
+def _handle_download_video(args: dict, **kw) -> str:
+    url = (args.get("url") or args.get("youtube_url") or "").strip()
+    if not url:
+        return tool_error("Missing required parameter: url")
+
+    def run():
+        return engine.download_video(
+            url,
+            out_dir=args.get("out_dir") or None,
+            max_height=int(args.get("max_height") or engine.DEFAULT_MAX_HEIGHT),
+        )
+    return _dispatch(run, "ce_download_video", "Failed to download video")
+
+
 def _handle_cut_clips(args: dict, **kw) -> str:
     video_path = args.get("video_path") or args.get("source") or ""
     if not video_path:
@@ -193,7 +207,7 @@ FETCH_TRANSCRIPT_SCHEMA = {
 
 SCORE_MOMENTS_SCHEMA = {
     "name": "ce_score_moments",
-    "description": "Score transcript segments and return the top non-overlapping 45-60 second clip candidates.",
+    "description": "Score transcript segments and return the top non-overlapping clip candidates, 50 to 90 seconds by default. Clip length varies with each moment's score.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -229,13 +243,27 @@ WRITE_COPY_SCHEMA = {
     },
 }
 
+DOWNLOAD_VIDEO_SCHEMA = {
+    "name": "ce_download_video",
+    "description": "Download the source video for a YouTube URL as an mp4, so ce_cut_clips can cut it. Returns the local path to pass to ce_cut_clips as video_path. Download once per video: a repeat call returns the saved file at once. Long videos can take a few minutes. If a call times out, call it again; a finished download is reused.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "url": {"type": "string", "description": "YouTube watch, share, or Shorts URL. Use the same URL as ce_run."},
+            "max_height": {"type": "integer", "description": "Highest video height to fetch, in pixels, 144 to 2160. Default 1080."},
+            "out_dir": {"type": "string", "description": "Optional folder inside the Content Engine work dir. Default: the shared downloads folder, so repeat calls reuse the file."},
+        },
+        "required": ["url"],
+    },
+}
+
 CUT_CLIPS_SCHEMA = {
     "name": "ce_cut_clips",
     "description": "Cut clips from a downloaded video with ffmpeg, burning in subtitles when a transcript is provided.",
     "parameters": {
         "type": "object",
         "properties": {
-            "video_path": {"type": "string", "description": "Path to the source mp4."},
+            "video_path": {"type": "string", "description": "Path to the source mp4, as returned by ce_download_video."},
             "clips": {"type": "array", "description": "List of {label, orientation (h|v), start, end}."},
             "out_dir": {"type": "string", "description": "Optional output directory."},
             "segments": {"type": "array", "description": "Transcript segments for subtitle timing."},
@@ -277,6 +305,7 @@ TOOLS = (
     (FETCH_TRANSCRIPT_SCHEMA, _handle_fetch_transcript),
     (SCORE_MOMENTS_SCHEMA, _handle_score_moments),
     (WRITE_COPY_SCHEMA, _handle_write_copy),
+    (DOWNLOAD_VIDEO_SCHEMA, _handle_download_video),
     (CUT_CLIPS_SCHEMA, _handle_cut_clips),
     (RUN_SCHEMA, _handle_run),
 )

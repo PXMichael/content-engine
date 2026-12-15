@@ -11,7 +11,7 @@ The engine is deterministic Python. It fetches the transcript, scores candidate 
 
 ## Tools
 
-If the `ce_*` MCP tools are available (`ce_run`, `ce_fetch_transcript`, `ce_score_moments`, `ce_write_copy`, `ce_cut_clips`), use them directly.
+If the `ce_*` MCP tools are available (`ce_run`, `ce_fetch_transcript`, `ce_score_moments`, `ce_write_copy`, `ce_download_video`, `ce_cut_clips`), use them directly. In a chat app with no shell, such as Claude Desktop, they are the only path.
 
 If they are not available, run the same engine from the plugin root through Bash:
 
@@ -45,7 +45,7 @@ After an install, a new terminal (or a restart of Claude Code) is needed for PAT
 1. **Run the engine on the URL.** `ce_run` (or CLI `run`) returns the video, the transcript path, the top clips with scores and text, and a first-draft copy per clip.
 2. **Pick the clips.** Read every candidate. The engine's scores are a filter, not a verdict: swap in a stronger moment if the text shows one, drop weak picks, and say in one line per clip why you chose it. Ask how many clips the user wants if they have not said.
 3. **Pull the full text of each pick.** The preview text is capped at 600 characters. Before judging or writing final copy, get the whole spoken passage with the `text` command or from the transcript JSON between `start` and `end`.
-4. **Download the source video once.** `python ce_cli.py download "<url>" --out <folder>` saves `<video_id>.mp4`. Use the same URL.
+4. **Download the source video once.** Call `ce_download_video` with the same URL and pass the `path` it returns to `ce_cut_clips` as `video_path`. From a shell, `python ce_cli.py download "<url>" --out <folder>` saves `<video_id>.mp4`. A repeat call for the same video reuses the saved file, so if a long download times out, call it again.
 5. **Write `clips.json`.** A JSON list, one entry per cut:
 
    ```json
@@ -55,8 +55,8 @@ After an install, a new terminal (or a restart of Claude Code) is needed for PAT
 
    `label`: letters, digits, `_` or `-` only. `orientation`: `v` for TikTok, Shorts, Reels; `h` for X, Facebook, YouTube. Keep the engine's start and end unless the text shows the cut lands mid-sentence.
 
-6. **Cut them.** Run the `cut` command. The engine trims silence, normalizes loudness to -14 LUFS, burns word-chunked subtitles from the transcript, face-tracks the vertical crop when OpenCV is installed, and probes every file.
-7. **Check the results and report.** Every clip returns `verified`, `size_mb`, `duration`, `crop_mode` (`face` or `center`), `subs` (cue count) and `dest_path`. List the output folder and each clip's status in a short table. When `verified` is false, read `verify.notes` and tell the user what failed. Do not call a clip done on a failed probe.
+6. **Cut them.** Call `ce_cut_clips` with the transcript segments, or run the `cut` command. The engine trims silence, normalizes loudness to -14 LUFS, burns word-chunked subtitles from the transcript, face-tracks the vertical crop when OpenCV is installed, and probes every file.
+7. **Check the results and report.** Every clip returns `verified`, `size_mb`, `duration`, `crop_mode` (`face` or `center`), `subs` (cue count) and `output` (the file path). The CLI also returns `dest_path` when `--dest` copied the file out. List the output folder and each clip's status in a short table. When `verified` is false, read `verify.notes` and tell the user what failed. Do not call a clip done on a failed probe.
 8. **Copy comes last.** Never invent a link and never use the source video URL as the clip link. If the clip is not published yet, leave the link out. After the user publishes and gives you the live URL, run `ce_write_copy` with the real clip text and that URL.
 
 ## Copy rules
@@ -69,7 +69,7 @@ After an install, a new terminal (or a restart of Claude Code) is needed for PAT
 
 ## Limits to respect
 
-- Output paths stay inside the Content Engine work dir (`~/.content-engine` by default, or `CE_HOME`). Always pass `--dest` on `cut` so finished files land in a folder the user can open.
+- Output paths stay inside the Content Engine work dir (`~/.content-engine` by default, or `CE_HOME`). On the CLI, always pass `--dest` on `cut` so finished files land in a folder the user can open. Through the MCP tools, finished clips stay in the work dir: give the user the folder that holds each `output` path.
 - Face-aware vertical crop needs OpenCV (`pip install opencv-python-headless`). Without it, vertical clips use a center crop and `crop_mode` reads `center`.
 - No captions on the video: the engine falls back to youtube-transcript-api, then to faster-whisper if installed. If fetch fails with "No transcript found", tell the user the video has no captions available.
 - The engine never posts. The user publishes; you write copy after.

@@ -354,6 +354,72 @@ def fetch_transcript(url: str, out_dir: Optional[str] = None) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Source video
+# ---------------------------------------------------------------------------
+
+DOWNLOAD_DIR = "downloads"
+DEFAULT_MAX_HEIGHT = 1080
+_MIN_HEIGHT, _MAX_HEIGHT = 144, 2160
+
+
+def require_video_id(url: str) -> str:
+    """Return the 11-character video id, or raise ValueError.
+
+    The id becomes a file name, so anything else is refused.
+    """
+    vid = video_id(url)
+    if len(vid) != 11 or not _SAFE_NAME_RE.fullmatch(vid):
+        raise ValueError("invalid url: no YouTube video id found")
+    return vid
+
+
+def _download_to(url: str, dest: Path, max_height: int = DEFAULT_MAX_HEIGHT) -> Dict[str, Any]:
+    """Download one YouTube video to dest as mp4 with yt-dlp.
+
+    The caller validates url and picks dest. A finished file is reused, so a
+    repeat call returns at once. yt-dlp writes to a .part file and renames it
+    only when the download is complete, so a half-done file never counts.
+    """
+    vid = require_video_id(url)
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists() and dest.stat().st_size > 0:
+        return {"video_id": vid, "path": str(dest), "cached": True,
+                "size_mb": round(dest.stat().st_size / 1048576, 2)}
+
+    h = int(max_height)
+    if not _MIN_HEIGHT <= h <= _MAX_HEIGHT:
+        raise ValueError(f"max_height must be between {_MIN_HEIGHT} and {_MAX_HEIGHT}")
+    fmt = (
+        f"bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]"
+        f"/best[height<={h}][ext=mp4]/best"
+    )
+    # yt-dlp reads % in -o as a template field. Double it so the path stays literal.
+    out_template = str(dest).replace("%", "%%")
+    cmd = [_ytdlp(), "-f", fmt, "--no-playlist", "--merge-output-format", "mp4",
+           "-o", out_template, "--", url]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    if r.returncode != 0 or not dest.exists():
+        raise RuntimeError("yt-dlp download failed: " + (r.stderr[-400:] or "no output file"))
+    return {"video_id": vid, "path": str(dest), "cached": False,
+            "size_mb": round(dest.stat().st_size / 1048576, 2)}
+
+
+def download_video(url: str, out_dir: Optional[str] = None,
+                   max_height: int = DEFAULT_MAX_HEIGHT) -> Dict[str, Any]:
+    """Download the source video into the work dir and return its path.
+
+    The file lands in <work dir>/downloads/<video_id>.mp4, or in out_dir when
+    that names a folder inside the work dir. Pass the returned path to
+    cut_clips as video_path.
+    """
+    url = validate_video_url(url)
+    vid = require_video_id(url)
+    folder = _resolve_out_dir(out_dir or DOWNLOAD_DIR)
+    return _download_to(url, Path(folder) / (vid + ".mp4"), max_height)
+
+
+# ---------------------------------------------------------------------------
 # Scoring
 # ---------------------------------------------------------------------------
 

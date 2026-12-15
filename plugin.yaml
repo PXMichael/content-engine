@@ -1,7 +1,7 @@
 name: content-engine
 label: Content Engine
 kind: standalone
-version: "0.4.0"
+version: "0.5.0"
 author: PXMichael
 homepage: https://github.com/PXMichael/content-engine
 license: MIT
@@ -12,6 +12,7 @@ provides_tools:
   - ce_fetch_transcript
   - ce_score_moments
   - ce_write_copy
+  - ce_download_video
   - ce_cut_clips
   - ce_run
 provides_hooks: []

@@ -9,11 +9,12 @@ One engine, three surfaces. Pick the one your team uses:
 
 ## What it does
 
-Five tools, the same names on every surface:
+Six tools, the same names on every surface:
 
 - `ce_fetch_transcript`: fetch the timestamped transcript and metadata for a YouTube video.
 - `ce_score_moments`: score transcript segments and return the top non-overlapping 50 to 90 second clip candidates. Clip length varies with each moment's score.
 - `ce_write_copy`: write a first draft of per-platform social copy from a clip transcript, after the clip is published. Pass the live URL; with none it leaves the link out instead of inventing one.
+- `ce_download_video`: download the source video as an mp4, once per video, and return its path for `ce_cut_clips`. A repeat call reuses the saved file.
 - `ce_cut_clips`: cut clips from a downloaded video with ffmpeg, burning in subtitles, with a face-tracked vertical crop and a verification probe.
 - `ce_run`: the whole pipeline in one call. Fetch, score, and draft copy.
 
@@ -72,7 +73,7 @@ Send a colleague the file `dist/content-engine.mcpb`, or rebuild it with `python
 
 The setting can be changed later: **Settings > Extensions > Content Engine > Configure**. If the machine cannot find Python, put the full path to `python.exe` (or `python3`) in that field.
 
-The extension connects Claude to the five tools listed above. It also exposes a `content-engine-workflow` prompt that returns the full operating manual: pick the clips, cut them, publish, then write copy with the live URL.
+The extension connects Claude to the six tools listed above. It also exposes a `content-engine-workflow` prompt that returns the full operating manual: pick the clips, cut them, publish, then write copy with the live URL.
 
 ## Install in Hermes Agent
 
@@ -111,7 +112,9 @@ Run Content Engine on https://www.youtube.com/watch?v=aircAruvnKk and give me th
 
 The engine fetches the transcript, scores the moments, and returns the top clips with a first draft of the copy. About 8 seconds for an 18 minute video.
 
-To cut clips, download the source once and run the cut step with the transcript:
+In Claude Desktop, ask Claude to cut the clips you picked. It downloads the source with `ce_download_video` and cuts with `ce_cut_clips`. Finished clips land in the work dir under `~/.content-engine`.
+
+From a terminal, download the source once and run the cut step with the transcript:
 
 ```bash
 python ce_cli.py download "<url>" --out <folder>
