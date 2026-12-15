@@ -1,0 +1,22 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "pursuing-x",
+  "description": "Pursuing X tools for Claude Code: Content Engine turns one long YouTube video into scored short clips and per-platform social copy.",
+  "owner": {
+    "name": "Pursuing X",
+    "email": "michael@pursuingx.com"
+  },
+  "plugins": [
+    {
+      "name": "content-engine",
+      "description": "One long video in, a week of content out. Scored 50 to 90 second clips with vertical face crop, burned-in subtitles, and per-platform social copy.",
+      "version": "0.4.0",
+      "author": {
+        "name": "Pursuing X"
+      },
+      "homepage": "https://github.com/PXMichael/content-engine",
+      "category": "content",
+      "source": "./"
+    }
+  ]
+}

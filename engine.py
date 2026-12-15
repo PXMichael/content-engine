@@ -73,6 +73,14 @@ def validate_video_url(url: str) -> str:
 
 
 def _hermes_home() -> Path:
+    """Root dir for work files.
+
+    CE_HOME wins so non-Hermes hosts (Claude Code, the standalone CLI) can
+    keep their data in ~/.content-engine without touching a Hermes install.
+    """
+    env = os.environ.get("CE_HOME")
+    if env:
+        return Path(env)
     try:
         import hermes_constants
         return Path(hermes_constants.get_hermes_home())

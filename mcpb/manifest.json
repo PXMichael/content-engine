@@ -1,0 +1,46 @@
+{
+  "manifest_version": "0.3",
+  "name": "content-engine",
+  "display_name": "Content Engine",
+  "version": "0.4.0",
+  "description": "One long YouTube video in, scored 50 to 90 second clips and per-platform social copy out.",
+  "long_description": "Content Engine turns one long YouTube video into a week of short clips and social posts.\n\nPaste a YouTube URL and it fetches the transcript, scores the best moments, cuts 50 to 90 second clips with burned-in subtitles and a face-tracked vertical crop, and drafts copy for X, Facebook, YouTube Shorts, TikTok and Instagram.\n\nRequires Python 3 (this extension asks for the Python command), yt-dlp and ffmpeg on PATH. Copy is drafted after a clip is published, using its real URL. The engine never posts anywhere.",
+  "author": {
+    "name": "Pursuing X",
+    "email": "michael@pursuingx.com"
+  },
+  "homepage": "https://github.com/PXMichael/content-engine",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/PXMichael/content-engine"
+  },
+  "support": "https://github.com/PXMichael/content-engine/issues",
+  "icon": "icon.png",
+  "license": "MIT",
+  "keywords": ["youtube", "clips", "shorts", "tiktok", "reels", "social media", "video"],
+  "server": {
+    "type": "python",
+    "entry_point": "ce_mcp.py",
+    "mcp_config": {
+      "command": "${user_config.python_command}",
+      "args": ["${__dirname}/ce_mcp.py"]
+    }
+  },
+  "user_config": {
+    "python_command": {
+      "type": "string",
+      "title": "Python command",
+      "description": "Command that runs Python 3 on this computer. Leave as python. On a Mac, use python3 if python is not found.",
+      "default": "python",
+      "required": true
+    }
+  },
+  "compatibility": {
+    "platforms": ["darwin", "win32"],
+    "runtimes": {
+      "python": ">=3.9"
+    }
+  },
+  "tools_generated": true,
+  "prompts_generated": true
+}
