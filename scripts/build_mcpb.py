@@ -18,7 +18,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / "dist"
-FILES = ("engine.py", "tools.py", "ce_mcp.py", "plugin.yaml")
+# Every module the server can import, plus the CLI that SKILL.md documents.
+# judge.py is imported only when a judge model is set; ce_cli.py is the shell
+# fallback. Leaving either out breaks a documented path without an error.
+FILES = ("engine.py", "tools.py", "ce_mcp.py", "judge.py", "ce_cli.py", "plugin.yaml")
 SKILL = ROOT / "skills" / "content-engine" / "SKILL.md"
 ICON = ROOT / ".claude-plugin" / "icon.png"
 MANIFEST = ROOT / "mcpb" / "manifest.json"

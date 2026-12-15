@@ -245,33 +245,16 @@ def cmd_text(args):
 
 
 def cmd_download(args):
+    # Without --out, the file goes to the shared downloads folder in the work
+    # dir, the same place the ce_download_video tool uses. --out is a local
+    # choice by the person at the keyboard, so it may point anywhere.
+    if not args.out:
+        return 0, engine.download_video(args.url, max_height=args.max_height)
     url = engine.validate_video_url(args.url)
-    vid = engine.video_id(url)
-    if args.out:
-        p = Path(args.out).expanduser()
-        if p.suffix.lower() != ".mp4":
-            dest = (p / (vid + ".mp4")).resolve()
-        else:
-            dest = p.resolve()
-    else:
-        dest = Path(engine._resolve_out_dir(None)) / (vid + ".mp4")
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists():
-        return 0, {"video_id": vid, "path": str(dest), "cached": True,
-                   "size_mb": round(dest.stat().st_size / 1048576, 2)}
-
-    h = int(args.max_height)
-    fmt = (
-        f"bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]"
-        f"/best[height<={h}][ext=mp4]/best"
-    )
-    cmd = [engine._ytdlp(), "-f", fmt, "--no-playlist", "--merge-output-format", "mp4",
-           "-o", str(dest), "--", url]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
-    if r.returncode != 0 or not dest.exists():
-        raise RuntimeError("yt-dlp download failed: " + (r.stderr[-400:] or "no output file"))
-    return 0, {"video_id": vid, "path": str(dest), "cached": False,
-               "size_mb": round(dest.stat().st_size / 1048576, 2)}
+    vid = engine.require_video_id(url)
+    p = Path(args.out).expanduser()
+    dest = (p if p.suffix.lower() == ".mp4" else p / (vid + ".mp4")).resolve()
+    return 0, engine._download_to(url, dest, args.max_height)
 
 
 def cmd_cut(args):
